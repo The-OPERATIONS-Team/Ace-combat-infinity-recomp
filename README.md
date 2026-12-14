@@ -120,6 +120,22 @@ A few environment variables you might want:
 
 F8 writes a full state snapshot to `out/` and F9 starts or stops a gameplay capture that `rsxreplay` can play back. Both are for debugging.
 
+### RPCN sign-in
+
+Set these environment variables for the game process to use RPCN protocol 32.
+Without `PS3_RPCN_HOST`, startup uses the existing offline runtime.
+
+| Variable | Value |
+| --- | --- |
+| `PS3_RPCN_HOST` | RPCN host name or IP address, without a scheme or port |
+| `PS3_RPCN_PORT` | RPCN TCP port. Defaults to `31313` |
+| `PS3_RPCN_NPID` | RPCN account ID |
+| `PS3_RPCN_PASSWORD` | Derived RPCN password value from the `Password` field in your own RPCS3 `rpcn.yml` |
+| `PS3_RPCN_TOKEN` | RPCN token if the server requires one |
+| `PS3_RPCN_CERT_SHA256` | For a self-signed server, the SHA-256 fingerprint of its TLS certificate as 64 hex digits. Omit this for normal Windows certificate and host-name validation |
+
+The client reads the certificate fingerprint before sending credentials. Obtain it directly from the server operator or the server's `cert.pem`. The client keeps these settings out of the game log. During sign-in the runtime uses the RPCN account profile and network clock. Guest NP ticket requests return the bytes issued by RPCN. ACI's HTTP backend, matchmaking rooms and P2P gameplay still require their own integration.
+
 ## Legal
 
 This project contains no code or assets from the game. Every recompiled file is produced on your machine from files you supply. ACE COMBAT is a trademark of Bandai Namco Entertainment. This project is not affiliated with Bandai Namco or Sony.

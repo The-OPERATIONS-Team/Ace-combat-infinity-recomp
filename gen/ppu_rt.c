@@ -6,6 +6,7 @@
 #include "statecap.h"
 #include "capture.h"
 #include "mtrace.h"
+#include "rpcn.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3545,6 +3546,7 @@ static uint32_t g_sucb[4], g_suarg[4];
 static uint64_t g_suevt[16][2]; static int g_suevt_n;
 static int g_netstart_phase;
 static DWORD g_netstart_t0;
+static uint32_t g_netstart_result;
 static uint32_t g_np_cb, g_np_arg;
 static int g_np_status = -1;
 static int g_np_cb_fire;
@@ -4039,11 +4041,22 @@ static int misc_hle(const char* name, PPUContext* ctx){
     if (IS("cellSysutilUnregisterCallback")){ g_sucb[(uint32_t)R(3)&3]=0; R(3)=0; return 1; }
     if (IS("cellSysutilCheckCallback")){
         if(g_netstart_phase==1){ sysutil_push(0x0801,0); g_netstart_phase=2; g_netstart_t0=GetTickCount(); }
-        else if(g_netstart_phase==2 && GetTickCount()-g_netstart_t0>400){
-            g_netstart_phase=0;
-            g_np_status=3; g_np_cb_fire=1;
-            sysutil_push(0x0802,0);
-            fprintf(stderr,"[NETCTL] netstart finished -> NP online\n");
+        else if(g_netstart_phase==2){
+            enum RpcnStatus rpcn = rpcn_status();
+            int online = rpcn_enabled();
+            if(g_netstart_result || (!online && GetTickCount()-g_netstart_t0>400) ||
+               (online && (rpcn==RPCN_ONLINE || rpcn==RPCN_FAILED))){
+                if(online && rpcn!=RPCN_ONLINE && !g_netstart_result) g_netstart_result=0x80130182u;
+                g_netstart_phase=0;
+                g_np_status=g_netstart_result ? -1 : 3;
+                g_np_cb_fire=1;
+                sysutil_push(0x0802,0);
+                fprintf(stderr,"[NETCTL] netstart finished (0x%08x)\n",g_netstart_result);
+            }
+        }
+        if(rpcn_enabled() && g_np_status==3 && rpcn_status()!=RPCN_ONLINE){
+            g_np_status=-1;
+            g_np_cb_fire=1;
         }
         for(;;){
             uint64_t st=0,pa=0; int have=0;
@@ -4062,6 +4075,12 @@ static int misc_hle(const char* name, PPUContext* ctx){
         if(g_np_ticket_fire){ g_np_ticket_fire=0;
             if(g_np_cb){ fprintf(stderr,"[NP] ticket ready (%d bytes)\n",NP_TICKET_SZ);
                 sysutil_call_guest(g_np_cb,255,NP_TICKET_SZ,g_np_arg); } }
+        int32_t ticket_result;
+        if(rpcn_enabled() && g_np_cb && rpcn_ticket_result(&ticket_result)){
+            if(ticket_result>0) fprintf(stderr,"[RPCN] NP ticket ready (%d bytes).\n",ticket_result);
+            else fprintf(stderr,"[RPCN] NP ticket request failed (0x%08x).\n",(uint32_t)ticket_result);
+            sysutil_call_guest(g_np_cb,255,(uint64_t)(int64_t)ticket_result,g_np_arg);
+        }
         for(;;){
             M2Req r; int have=0;
             EnterCriticalSection(&g_lock);
@@ -4073,7 +4092,12 @@ static int misc_hle(const char* name, PPUContext* ctx){
         }
         R(3)=0; return 1; }
 
-    if (IS("sceNpManagerGetStatus")){ if(R(3)) PPU_STW(g_base,(uint32_t)R(3),(uint32_t)g_np_status); R(3)=0; return 1; }
+    if (IS("sceNpManagerGetStatus")){
+        int state=g_np_status;
+        if(rpcn_enabled() && state==3 && rpcn_status()!=RPCN_ONLINE) state=-1;
+        if(R(3)) PPU_STW(g_base,(uint32_t)R(3),(uint32_t)state);
+        R(3)=0; return 1;
+    }
     if (IS("sceNpManagerRegisterCallback")){
         g_np_cb=(uint32_t)R(3); g_np_arg=(uint32_t)R(4);
         if(g_np_status==3) g_np_cb_fire=1;
@@ -4081,13 +4105,38 @@ static int misc_hle(const char* name, PPUContext* ctx){
     if (IS("sceNpManagerUnregisterCallback")){ g_np_cb=0; R(3)=0; return 1; }
     if (IS("sceNpManagerGetNpId")){
         uint32_t o=(uint32_t)R(3);
+        if(rpcn_enabled()){
+            RpcnProfile player;
+            if(!o || (uint64_t)o+36>g_size){ R(3)=0x8002aa03u; return 1; }
+            if(!rpcn_profile(&player)){ R(3)=0x8002aa0cu; return 1; }
+            memset(g_base+o,0,36);
+            memcpy(g_base+o,player.npid,sizeof(player.npid));
+            R(3)=0; return 1;
+        }
         if(o){ memset(g_base+o,0,36); memcpy(g_base+o,"recomp",6); }
         R(3)=0; return 1; }
     if (IS("sceNpManagerGetOnlineName")){
         uint32_t o=(uint32_t)R(3);
+        if(rpcn_enabled()){
+            RpcnProfile player;
+            if(!o || (uint64_t)o+52>g_size){ R(3)=0x8002aa03u; return 1; }
+            if(!rpcn_profile(&player)){ R(3)=0x8002aa0cu; return 1; }
+            memset(g_base+o,0,52);
+            memcpy(g_base+o,player.name,sizeof(player.name));
+            R(3)=0; return 1;
+        }
         if(o){ memset(g_base+o,0,48); memcpy(g_base+o,"recomp",6); }
         R(3)=0; return 1; }
-    if (IS("sceNpManagerGetAvatarUrl")){ uint32_t o=(uint32_t)R(3); if(o) g_base[o]=0; R(3)=0; return 1; }
+    if (IS("sceNpManagerGetAvatarUrl")){
+        uint32_t o=(uint32_t)R(3);
+        if(rpcn_enabled()){
+            RpcnProfile player;
+            if(!o || (uint64_t)o+RPCN_AVATAR_SIZE>g_size){ R(3)=0x8002aa03u; return 1; }
+            if(!rpcn_profile(&player)){ R(3)=0x8002aa0cu; return 1; }
+            memcpy(g_base+o,player.avatar,sizeof(player.avatar));
+        } else if(o) g_base[o]=0;
+        R(3)=0; return 1;
+    }
     if (IS("sceNpManagerGetAccountAge")){ if(R(3)) PPU_STW(g_base,(uint32_t)R(3),25); R(3)=0; return 1; }
     if (IS("sceNpManagerGetAccountRegion")){
         uint32_t cc=(uint32_t)R(3), lg=(uint32_t)R(4);
@@ -4104,6 +4153,14 @@ static int misc_hle(const char* name, PPUContext* ctx){
         if(o){ PPU_STW(g_base,o,1); PPU_STW(g_base,o+4,(uint32_t)-1); PPU_STW(g_base,o+8,(uint32_t)-1); PPU_STW(g_base,o+12,0); }
         R(3)=0; return 1; }
     if (IS("sceNpManagerGetNetworkTime")){
+        if(rpcn_enabled()){
+            uint32_t o=(uint32_t)R(3);
+            if(!o || (uint64_t)o+8>g_size){ R(3)=0x8002aa03u; return 1; }
+            uint64_t tick=rpcn_network_time();
+            if(!tick){ R(3)=0x8002aa0cu; return 1; }
+            PPU_STD(g_base,o,tick);
+            R(3)=0; return 1;
+        }
         if(g_np_status!=3){ R(3)=0x8002aa0cu; return 1; }
         FILETIME ft; GetSystemTimeAsFileTime(&ft);
         uint64_t t1601=((uint64_t)ft.dwHighDateTime<<32)|ft.dwLowDateTime;
@@ -4125,9 +4182,29 @@ static int misc_hle(const char* name, PPUContext* ctx){
     if (IS("cellSaveDataAutoLoad2")){ R(3)=0x8002b304u; return 1; }
 
     if (IS("sceNpManagerRequestTicket")||IS("sceNpManagerRequestTicket2")){
+        if(rpcn_enabled()){
+            int first=IS("sceNpManagerRequestTicket2") ? 5 : 4;
+            uint32_t service=(uint32_t)R(first), cookie=(uint32_t)R(first+1), size=(uint32_t)R(first+2);
+            size_t remaining=service<g_size ? g_size-service : 0;
+            if(!R(3) || !service || !remaining || !g_base[service] || size>RPCN_COOKIE_MAX ||
+               (size && (!cookie || (uint64_t)cookie+size>g_size)) ||
+               !memchr(g_base+service,0,remaining<256 ? remaining : 256)){
+                R(3)=0x8002a015u; return 1;
+            }
+            if(rpcn_status()!=RPCN_ONLINE){ R(3)=0x8002aa0cu; return 1; }
+            R(3)=rpcn_request_ticket((const char*)g_base+service,size ? g_base+cookie : NULL,size) ? 0 : 0x8002a00au;
+            return 1;
+        }
         g_np_ticket_fire=1; R(3)=0; return 1; }
     if (IS("sceNpManagerGetTicket")){
         uint32_t buf=(uint32_t)R(3), szp=(uint32_t)R(4);
+        if(rpcn_enabled()){
+            if(!szp || (uint64_t)szp+4>g_size){ R(3)=0x8002aa03u; return 1; }
+            uint32_t capacity=buf ? (uint32_t)PPU_LW(g_base,szp) : 0;
+            if(buf && (uint64_t)buf+capacity>g_size){ R(3)=0x8002aa03u; return 1; }
+            PPU_STW(g_base,szp,rpcn_get_ticket(buf ? g_base+buf : NULL,capacity));
+            R(3)=0; return 1;
+        }
         if(!buf){ if(szp) PPU_STW(g_base,szp,NP_TICKET_SZ); R(3)=0; return 1; }
         uint32_t want=szp?(uint32_t)PPU_LW(g_base,szp):NP_TICKET_SZ;
         if(want>NP_TICKET_SZ) want=NP_TICKET_SZ;
@@ -4310,7 +4387,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
         R(3)=0; return 1; }
     if (IS("cellHttpSendRequest")){
         uint32_t bp=(uint32_t)R(4), bl=(uint32_t)R(5);
-        if(bp && bl && (uint64_t)bp+bl<=g_size)
+        if(!rpcn_enabled() && bp && bl && (uint64_t)bp+bl<=g_size)
             fprintf(stderr,"[HTTP-REQ] %s <- %.*s\n",g_http_path,(int)(bl>1024?1024:bl),(const char*)(g_base+bp));
         wind_build_response(g_http_path);
         if(R(6)) PPU_STW(g_base,(uint32_t)R(6),bl);
@@ -4354,10 +4431,20 @@ static int misc_hle(const char* name, PPUContext* ctx){
     if (IS("cellNetCtlGetState")){ if(R(3)) PPU_STW(g_base,(uint32_t)R(3),3); R(3)=0; return 1; }
     if (IS("cellNetCtlAddHandler")){ if(R(5)) PPU_STW(g_base,(uint32_t)R(5),1); R(3)=0; return 1; }
     if (IS("cellNetCtlDelHandler")){ R(3)=0; return 1; }
-    if (IS("cellNetCtlNetStartDialogLoadAsync")){ g_netstart_phase=1; R(3)=0; return 1; }
-    if (IS("cellNetCtlNetStartDialogAbortAsync")){ if(g_netstart_phase){ g_netstart_phase=2; g_netstart_t0=0; } R(3)=0; return 1; }
+    if (IS("cellNetCtlNetStartDialogLoadAsync")){
+        g_netstart_result=0; g_netstart_phase=1;
+        if(rpcn_enabled()) rpcn_start();
+        R(3)=0; return 1;
+    }
+    if (IS("cellNetCtlNetStartDialogAbortAsync")){
+        if(g_netstart_phase){
+            g_netstart_phase=2; g_netstart_t0=0;
+            if(rpcn_enabled()) g_netstart_result=0x80130191u;
+        }
+        R(3)=0; return 1;
+    }
     if (IS("cellNetCtlNetStartDialogUnloadAsync")){
-        if(R(3)) PPU_STW(g_base,(uint32_t)R(3)+4,0);
+        if(R(3)) PPU_STW(g_base,(uint32_t)R(3)+4,g_netstart_result);
         sysutil_push(0x0803,0);
         R(3)=0; return 1; }
     if (IS("cellNetCtlGetInfo")){
