@@ -2892,8 +2892,24 @@ static void gcm_call_guest(uint32_t opd, uint64_t arg){
     PPCFunc f=ppu_lookup(code); if(f) f(c,g_base);
     free(c);
 }
-static int gcm_complete_mlaa(uint32_t opd, uint32_t cause){
-    /* NPUB31347 copies the render target before this in-place SPU MLAA pass. */
+typedef struct {
+    uint32_t cause, chain, job_list, sequence, label, done, count;
+    uint32_t submitted[16], result_count;
+    DWORD started;
+    int callback_enabled, reported;
+} MlaaTrace;
+
+static __declspec(thread) MlaaTrace* mlaa_callback_trace;
+
+/* Called after the original SPURS submission in game/patches.txt. */
+void ppu_mlaa_submit_result(PPUContext* ctx){
+    MlaaTrace* t=mlaa_callback_trace;
+    if(t && t->result_count<t->count)
+        t->submitted[t->result_count++]=(uint32_t)ctx->r[3];
+}
+
+static int gcm_trace_mlaa(MlaaTrace* t, uint32_t opd, uint32_t cause, int callback_enabled){
+    /* NPUB31347's user handler receives the owner of the SPU MLAA request. */
     enum { MLAA_HANDLER = 0x461448, MLAA_REQUEST = 4808, MLAA_DONE = 44 };
     uint64_t request = (uint64_t)cause + MLAA_REQUEST;
     if(!opd || (uint64_t)opd+8>g_size || PPU_LW(g_base,opd)!=MLAA_HANDLER ||
@@ -2901,25 +2917,52 @@ static int gcm_complete_mlaa(uint32_t opd, uint32_t cause){
 
     uint32_t job=(uint32_t)request, count=PPU_LW(g_base,job);
     uint32_t desc=PPU_LW(g_base,job+20), done=job+MLAA_DONE;
-    if(!count || count>16 || !desc || (desc&3) || (uint64_t)desc+count*64>g_size ||
+    uint32_t chain=PPU_LW(g_base,job+8), job_list=PPU_LW(g_base,job+12);
+    if(!count || count>ARRAYSIZE(t->submitted) || !desc || (uint64_t)desc+12>g_size ||
        PPU_LW(g_base,desc+8)!=done) return 0;
     uint32_t label=PPU_LW(g_base,desc+4);
     if(!gcm_label_ea || label<gcm_label_ea || label-gcm_label_ea>=0x4000 || (label&15)) return 0;
-    for(uint32_t i=0;i<count;i++){
-        uint32_t tile=desc+i*64, src=PPU_LW(g_base,tile+12);
-        if(!src || src!=PPU_LW(g_base,tile+16)) return 0;
-    }
-
-    /* Publish both signals without queuing SPU writes to the copied image. */
-    uint32_t seq=PPU_LW(g_base,desc);
-    InterlockedExchange((volatile LONG*)(g_base+label),(LONG)__builtin_bswap32(seq));
-    InterlockedExchange((volatile LONG*)(g_base+done),(LONG)__builtin_bswap32(1));
-    static int logged;
-    if(!logged){
-        logged=1;
-        fprintf(stderr,"[GCM] Presenting the copied image without SPU MLAA.\n");
-    }
+    *t=(MlaaTrace){.cause=cause,.chain=chain,.job_list=job_list,.sequence=PPU_LW(g_base,desc),
+        .label=label,.done=done,.count=count,.started=GetTickCount(),.callback_enabled=callback_enabled};
     return 1;
+}
+
+static FILE* gcm_mlaa_log(void){
+    wchar_t path[MAX_PATH];
+    DWORD length=GetModuleFileNameW(NULL,path,ARRAYSIZE(path));
+    if(!length || length>=ARRAYSIZE(path)) return NULL;
+    wchar_t* name=wcsrchr(path,L'\\');
+    if(!name || swprintf_s(name+1,ARRAYSIZE(path)-(name+1-path),L"mlaa-hang-%lu.log",
+                           (unsigned long)GetCurrentProcessId())<0) return NULL;
+    return _wfopen(path,L"ab");
+}
+
+static void gcm_report_mlaa(MlaaTrace* t, DWORD now, const char* reason, uint32_t fifo){
+    if(t->reported) return;
+    t->reported=1;
+    FILE* log=gcm_mlaa_log();
+    FILE* f=log ? log : stderr;
+    fprintf(f,"[MLAA] %s after %lu ms, frame=%ld, irq=0x%x, fifo=0x%x\n",
+            reason,(unsigned long)(now-t->started),g_flipno,t->cause,fifo);
+    fprintf(f,"label[0x%x]=0x%x, expected=0x%x, completion[0x%x]=0x%x\n",
+            t->label-gcm_label_ea,PPU_LW(g_base,t->label),t->sequence,t->done,PPU_LW(g_base,t->done));
+    fprintf(f,"SPURS chain=0x%x callback=%s submissions=%u/%u\n",t->chain,
+            t->callback_enabled?"enabled":"suppressed",t->result_count,t->count);
+    for(uint32_t i=0;i<t->result_count;i++){
+        if(t->job_list && (uint64_t)t->job_list+(i+1)*4<=g_size)
+            fprintf(f,"job[%u]=%u result=0x%08x\n",i,PPU_LW(g_base,t->job_list+i*4),t->submitted[i]);
+        else fprintf(f,"job[%u] result=0x%08x\n",i,t->submitted[i]);
+    }
+    if(t->chain && (uint64_t)t->chain+84<=g_size){
+        fprintf(f,"SPURS fields:");
+        for(uint32_t off=0;off<=80;off+=16) fprintf(f," +0x%x=0x%08x",off,PPU_LW(g_base,t->chain+off));
+        fputc('\n',f);
+    }
+    for(int i=0;i<NSPUTHR;i++)
+        if(g_sputhr[i].started && g_sputhr[i].t)
+            fprintf(f,"SPU 0x%x pc=0x%x\n",g_sputhr[i].id,spu_thread_pc(g_sputhr[i].t));
+    if(log) fclose(log);
+    else fflush(f);
 }
 
 static DWORD WINAPI gcm_vblank_main(LPVOID p){
@@ -2950,6 +2993,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
     { const char* e = config_advanced("PS3_GCM_ACQSPIN"); if(e){ int v=atoi(e); if(v>=0&&v<=1000000) acq_spin=v; }
       e = config_advanced("PS3_GCM_STALLHOT"); if(e){ int v=atoi(e); if(v>=0&&v<=100000) stall_hot=v; } }
     uint32_t park_ea = 0, park_val = 0; int park_acq = 0;
+    MlaaTrace mlaa={0};
     enum { FW_GAME, FW_ACQ, FW_JTS };
     int fw_kind = FW_GAME;
     uint64_t fa_busy=0, fa_acq=0, fa_jts=0, fa_game=0, fa_vsync=0;
@@ -3073,6 +3117,8 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
                                         park_ea=gcm_label_ea+sem_off; park_val=arg; park_acq=1; break; }
                                     MTRC(MTRC_FIFO_STALL,0,sem_off,arg,
                                          GetTickCount()-stall_since,"acquire TIMEOUT");
+                                    if(mlaa.cause && mlaa.label==gcm_label_ea+sem_off && mlaa.sequence==arg)
+                                        gcm_report_mlaa(&mlaa,now2,"RSX label wait timed out",hdr);
                                     static int nsk; if(nsk++<40)
                                         fprintf(stderr,"[GCM] acquire TIMEOUT off=0x%x want=0x%x have=0x%x\n",
                                                 sem_off,arg,PPU_LW(g_base,gcm_label_ea+sem_off));
@@ -3101,10 +3147,12 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
                             static int n3; if(n3++<16 || gcm_log)
                                 fprintf(stderr,"[GCM] %lu user-interrupt cause=0x%x handler=0x%x\n",
                                         (unsigned long)GetTickCount(),arg,gcm_user_handler_opd);
-                            if(!gcm_complete_mlaa(gcm_user_handler_opd,arg)){
-                              static int nocb=-1;
-                              if(nocb<0) nocb=config_advanced("PS3_GCM_NOUSERCB")?1:0;
-                              if(!nocb) gcm_call_guest(gcm_user_handler_opd,arg); }
+                            static int nocb=-1;
+                            if(nocb<0) nocb=config_advanced("PS3_GCM_NOUSERCB")?1:0;
+                            if(gcm_trace_mlaa(&mlaa,gcm_user_handler_opd,arg,!nocb))
+                                mlaa_callback_trace=&mlaa;
+                            if(!nocb) gcm_call_guest(gcm_user_handler_opd,arg);
+                            mlaa_callback_trace=NULL;
                         }
                         else if(m==0xe924||m==0xe944){
                             gcm_flip_status=1; InterlockedExchange(&gcm_flip_buf,(LONG)arg);
@@ -3145,6 +3193,11 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
             else if(put!=get){ PPU_STW(g_base,gcm_ctrl_ea+4,put); hot = hot_win; }
         }
         DWORD now = GetTickCount();
+        if(mlaa.cause && !mlaa.reported && now-mlaa.started>=500){
+            if(PPU_LW(g_base,mlaa.done) && PPU_LW(g_base,mlaa.label)==mlaa.sequence)
+                mlaa.cause=0;
+            else gcm_report_mlaa(&mlaa,now,"SPU MLAA completion timed out",PPU_LW(g_base,gcm_ctrl_ea+4));
+        }
         LARGE_INTEGER qnow; QueryPerformanceCounter(&qnow);
         int vb_now = (qnow.QuadPart - last_vb_q >= vb_period);
         int vsync = (gcm_flip_mode == 2);

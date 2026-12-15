@@ -4,3 +4,4 @@
 0x00111da4 0x4bfa7109 guard uint32_t _n; if (ppu_acipatch(&_n)) ctx->r[3]=(uint64_t)_n;
 0x00115c04 0x4bf92add guard if (ppu_acipatch(0)) ctx->r[3]=(uint64_t)1;
 0x003ad5ec 0x83630018 replace ctx->r[27] = 0;
+0x00aca0b4 0x4806d141 replace extern void ppu_mlaa_submit_result(PPUContext*); ctx->lr = 0xaca0b8ull; sub_b371f4(ctx, base); ppu_mlaa_submit_result(ctx);
