@@ -3554,6 +3554,9 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
     uint16_t d1=0, d2=0;
     int rx=0x80, ry=0x80, lx=0x80, ly=0x80;
     trig[0]=trig[1]=0;
+    const int focused = rsxvk_has_focus();
+    const char* foreground_only = config_get("Input", "GamepadForegroundOnly");
+    const int read_gamepad = focused || (foreground_only && !strcmp(foreground_only, "0"));
     static float ldz=-1.0f, rdz, lsn, rsn, lcv, rcv;
     if(ldz<0.0f){
         ldz=pad_envf("PS3_PAD_LDZ",7849.0f);
@@ -3568,7 +3571,7 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
     }
     int xi_ok = 0;
     static DWORD xi_down_until;
-    if(GetTickCount() >= xi_down_until){
+    if(read_gamepad && GetTickCount() >= xi_down_until){
         XINPUT_STATE st;
         DWORD r = XInputGetState(0, &st);
         if(r == ERROR_SUCCESS){
@@ -3597,7 +3600,7 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
             xi_down_until = GetTickCount() + 2000;
         }
     }
-    if(!xi_ok){
+    if(read_gamepad && !xi_ok){
         RsxvkPad sp;
         if(rsxvk_pad_read(&sp)){
             d1 |= sp.d1; d2 |= sp.d2;
@@ -3606,7 +3609,7 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
             pad_stick(sp.rx,sp.ry,(int)rdz,rsn,rcv,&rx,&ry);
         }
     }
-    if(rsxvk_has_focus()){
+    if(focused){
         #define KD(vk) (GetAsyncKeyState(vk) & 0x8000)
         if(KD(VK_RETURN)) d1 |= 1u<<3;
         if(KD(VK_BACK))   d1 |= 1u<<0;

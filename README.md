@@ -113,6 +113,7 @@ A few settings in `config.ini`:
 | --- | --- |
 | `[Game] Fuel` | Sortie tickets granted per refill (default 6). `0` turns the offline fuel patch off |
 | `[Audio] Volume` | Master volume, default `1.0` |
+| `[Input] GamepadForegroundOnly` | `1` requires window focus for gamepads and is the default. `0` allows gamepads to work in the background. Keyboard input always requires focus |
 | `[Video] Present` | `fifo` waits for your monitor's vsync. The default is `mailbox` when the driver offers it |
 | `[Advanced] PROF` | Set to `1` to enable the profiler. F7 starts and stops a recording in `out/` |
 
