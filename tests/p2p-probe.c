@@ -55,6 +55,36 @@ static int net(const char* name, unsigned a, unsigned b, unsigned c, unsigned d,
     return (int)ctx.r[3];
 }
 
+static unsigned signal_ctx;
+static uint32_t signal_call(const char* op, unsigned a, unsigned b, unsigned c)
+{
+    PPUContext ctx = {0};
+    ctx.r[3]=signal_ctx; ctx.r[4]=a; ctx.r[5]=b; ctx.r[6]=c; ctx.r[7]=0x930;
+    assert(signaling_hle(op,&ctx,guest,sizeof(guest)));
+    return (uint32_t)ctx.r[3];
+}
+
+static unsigned probe_owner(unsigned owner)
+{
+    assert(owner && !signal_call("sceNpSignalingActivateConnection",owner,0x910,0));
+    unsigned id=PPU_LW(guest,0x910);
+    assert(id && !signal_call("sceNpSignalingGetConnectionStatus",id,0x914,0x918));
+    SignalEvent e={0};
+    for (int i=0; i<250 && !signaling_poll(&e); i++) Sleep(20);
+    assert(e.event==1 && e.connection==id && e.context==signal_ctx && e.callback==8 && e.argument==9);
+    assert(!signal_call("sceNpSignalingGetConnectionStatus",id,0x914,0x918));
+    assert(PPU_LW(guest,0x914)==2 && PPU_LW(guest,0x918)==0x7f000002 && PPU_LH(guest,0x930)==3658);
+    assert(!signal_call("sceNpSignalingGetPeerNetInfo",owner,0x920,0));
+    e=(SignalEvent){0};
+    for (int i=0; i<250 && !signaling_poll(&e); i++) Sleep(20);
+    assert(e.event==3 && e.connection==PPU_LW(guest,0x920));
+    PPU_STW(guest,0x940,28);
+    assert(!signal_call("sceNpSignalingGetPeerNetInfoResult",e.connection,0x940,0));
+    assert(PPU_LW(guest,0x944)==0x7f000002 && PPU_LH(guest,0x958)==3658);
+    puts("pre-join signaling passed");
+    return id;
+}
+
 static void exchange(uint64_t room, int host, int fd)
 {
     MatchingEvent e = event(0x5102);
@@ -86,6 +116,15 @@ static void exchange(uint64_t room, int host, int fd)
         assert(PPU_LW(guest,0x710)==((host == (code==4)) ? 0x7f000003u : 0x7f000002u));
     }
     PPU_STH(guest,0x628,host ? 5001 : 5000);
+    puts("datagram peer ready");
+    // The other process may still be completing its signaling handshake.
+    // Send the first unreliable datagram once both peers are active.
+    unsigned wait;
+    for (wait = 0; wait < 500; wait++) {
+        if (GetFileAttributesA("send-datagrams") != INVALID_FILE_ATTRIBUTES) break;
+        Sleep(10);
+    }
+    assert(wait < 500);
     for (int i=0; i<2; i++) {
         if (i==host) {
             PPU_STW(guest,0x640,0x12340000u+i);
@@ -103,6 +142,41 @@ static void exchange(uint64_t room, int host, int fd)
     assert(net("recvfrom",fd,0x640,4,0x80,0,0)==-1 && PPU_LW(guest,0x700)==35);
     assert(!net("socketclose",fd,0,0,0,0,0));
     puts("duplex UDP passed");
+
+    int stream=net("socket",2,10,0,0,0,0);
+    assert(stream>=0);
+    PPU_STH(guest,0x622,5010);
+    PPU_STH(guest,0x628,3658);
+    if (host) {
+        assert(!net("bind",stream,0x620,16,0,0,0));
+        assert(!net("listen",stream,4,0,0,0,0));
+        int listener=stream;
+        for (int i=0; i<300; i++) {
+            stream=net("accept",listener,0,0,0,0,0);
+            if (stream>=0) break;
+            Sleep(10);
+        }
+        assert(stream>=0);
+        assert(!net("socketclose",listener,0,0,0,0,0));
+    } else assert(!net("connect",stream,0x620,16,0,0,0));
+    for (int dir=0;dir<2;dir++) {
+        if (dir==host) {
+            memset(guest+0x4000,33+dir,2801);
+            assert(net("send",stream,0x4000,2801,0,0,0)==2801);
+        } else {
+            int got=0;
+            for (int i=0; i<300 && got<2801; i++) {
+                int n=net("recv",stream,0x4000+got,200,0,0,0);
+                if (n>0) got+=n;
+                else Sleep(10);
+            }
+            assert(got==2801);
+            for (int i=0;i<got;i++) assert(guest[0x4000+i]==33+dir);
+        }
+    }
+    if (host) Sleep(500);
+    assert(!net("socketclose",stream,0,0,0,0,0));
+    puts("duplex stream passed");
 }
 
 int main(int argc, char** argv)
@@ -127,6 +201,13 @@ int main(int argc, char** argv)
     assert(world == 65537);
     memset(guest+0x200,0,112);
     uint64_t room;
+    signal_ctx=0x980;
+    assert(!signal_call("sceNpSignalingCreateCtx",8,9,0x900));
+    signal_ctx=PPU_LW(guest,0x900);
+    assert(signal_ctx && !signal_call("sceNpSignalingAddExtendedHandler",10,11,0));
+    PPU_STW(guest,0x940,24);
+    assert(!signal_call("sceNpSignalingGetLocalNetInfo",0x940,0,0));
+    assert(PPU_LW(guest,0x944)==(!strcmp(argv[1],"host") ? 0x7f000002 : 0x7f000003));
     int fd=net("socket",2,6,0,0,0,0);
     assert(fd>=0);
     PPU_STH(guest,0x522,3658);
@@ -180,6 +261,7 @@ int main(int argc, char** argv)
         request("SearchRoom"); event(0x106);
         assert(PPU_LW(guest,0x1008)==1);
         unsigned external=PPU_LW(guest,0x100c);
+        unsigned conn=probe_owner(PPU_LW(guest,external+48));
         room=PPU_LD(guest,external+24);
         assert(room && PPU_LH(guest,external+38)==1);
         assert(PPU_LW(guest,external+68)==1);
@@ -193,6 +275,7 @@ int main(int argc, char** argv)
         unsigned internal=PPU_LW(guest,0x1000);
         assert(PPU_LD(guest,internal+16)==room);
         assert(PPU_LW(guest,internal+40)==2 && PPU_LW(guest,internal+44) && PPU_LW(guest,internal+48));
+        assert(!signal_call("sceNpSignalingDeactivateConnection",conn,0,0));
         exchange(room,0,fd);
         request("GetRoomDataInternal"); event(0x10a);
         assert(PPU_LW(guest,PPU_LW(guest,0x1000)+40)==2);
@@ -201,6 +284,7 @@ int main(int argc, char** argv)
     PPU_STD(guest,0x200,room);
     request("LeaveRoom"); event(0x103);
     assert(PPU_LD(guest,0x1000)==room);
+    assert(!signal_call("sceNpSignalingDestroyCtx",0,0,0));
     puts("PASS");
     return 0;
 }

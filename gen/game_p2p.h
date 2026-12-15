@@ -17,4 +17,11 @@ void p2p_leave(uint16_t id);
 int p2p_event(uint16_t* member, uint32_t* error);
 int p2p_info(uint16_t id, PeerInfo* info);
 int p2p_socket(const char* name, PPUContext* ctx, uint8_t* base, uint64_t size, uint32_t error_addr);
+typedef struct {
+    uint32_t callback, context, connection, event, error, argument;
+    int uses_loopback;
+} SignalEvent;
+int signaling_hle(const char* name, PPUContext* ctx, uint8_t* base, uint64_t size);
+int signaling_poll(SignalEvent* event);
+void signaling_helper(const uint8_t* data, size_t size);
 #endif

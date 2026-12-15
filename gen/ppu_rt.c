@@ -4275,6 +4275,19 @@ static int misc_hle(const char* name, PPUContext* ctx){
             else fprintf(stderr,"[RPCN] NP ticket request failed (0x%08x).\n",(uint32_t)ticket_result);
             sysutil_call_guest(g_np_cb,255,(uint64_t)(int64_t)ticket_result,g_np_arg);
         }
+        SignalEvent signal;
+        while (signaling_poll(&signal)) {
+            /* ACI caches its local and public IPs before resolving a room.
+               After switching to a distinct loopback address for RPCS3,
+               refresh that pair before the guest sends its pre-join probe.
+               The host matches the probe's pair to the lobby stream. */
+            if (signal.uses_loopback && (signal.event == 1 || signal.event == 12) &&
+                (uint64_t)signal.callback + 8 <= g_size && PPU_LW(g_base,signal.callback) == 0x750c70u) {
+                sysutil_call_guest_code(0x7344f4u,PPU_LW(g_base,signal.callback+4),signal.argument,0,0,0,0,0,0);
+            }
+            sysutil_call_guest5(signal.callback, signal.context, signal.connection,
+                                signal.event, signal.error, signal.argument);
+        }
         MatchingEvent matching_event;
         while (game_matching_poll(&matching_event)) {
             MatchingEvent* e = &matching_event;
@@ -4442,6 +4455,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
         else R(3) = _strnicmp((char*)g_base+a,(char*)g_base+b,17) ? 0x8002ab0fu : 0;
         return 1;
     }
+    if (signaling_hle(name,ctx,g_base,g_size)) return 1;
     if (game_matching_hle(name,ctx,g_base,g_size)) return 1;
     if (IS("sceNpMatching2CreateContext")){
         if(R(6)) PPU_STH(g_base,(uint32_t)R(6),1);

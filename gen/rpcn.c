@@ -590,10 +590,15 @@ static int receive_notification(RpcnConnection* conn, const uint8_t* header, ULO
 {
     unsigned type = (unsigned)get_le(header + 1, 2);
     size_t size = (size_t)get_le(header + 3, 4) - RPCN_HEADER;
-    if (type > 4 || !size || size > ROOM_PACKET_MAX) return discard(conn, size, deadline);
+    if ((type > 4 && type != 12) || !size || size > ROOM_PACKET_MAX) return discard(conn, size, deadline);
     uint8_t* bytes = malloc(size);
     if (!bytes) return discard(conn, size, deadline);
     if (!tls_read(conn, bytes, size, deadline)) { free(bytes); return 0; }
+    if (type == 12) { // SignalingHelper, independent of Matching2 room state
+        signaling_helper(bytes, size);
+        free(bytes);
+        return 1;
+    }
     AcquireSRWLockExclusive(&session_lock);
     if (notification_count < ROOM_NOTIFICATIONS) {
         unsigned at = (notification_read + notification_count++) % ROOM_NOTIFICATIONS;

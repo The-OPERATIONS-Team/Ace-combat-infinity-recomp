@@ -64,13 +64,25 @@ try:
                 assert host.poll() is None,log.read_text()
                 time.sleep(.1)
             else: raise RuntimeError('Host did not create room')
-    assert child.wait(18)==0,log.read_text()
+    probes = ((host, base/'p2p-host'), (child, base/'p2p-guest'))
+    for _ in range(100):
+        logs = [(base/f'{directory.name}.log').read_text() for _, directory in probes]
+        if all('datagram peer ready' in output for output in logs):
+            break
+        assert all(proc.poll() is None for proc, _ in probes), '\n'.join(logs)
+        time.sleep(.1)
+    else:
+        raise RuntimeError('Peers did not both become ready for datagrams\n' + '\n'.join(logs))
+    for _, directory in probes:
+        (directory/'send-datagrams').touch()
+    assert child.wait(18)==0,(base/'p2p-host.log').read_text() + log.read_text()
     assert host.wait(18)==0,(base/'p2p-host.log').read_text()
     endpoint=hashlib.sha256(f'127.0.0.1:{port}'.encode()).hexdigest()
     for role in ('host','guest'):
         assert (base/f'p2p-{role}'/'rpcn-trust'/f'{endpoint}.sha256').read_bytes()==fingerprint
     for output in ((base/'p2p-host.log').read_text(),log.read_text()):
         assert 'RPCN UDP mapping confirmed' in output and 'duplex UDP passed' in output
+        assert 'duplex stream passed' in output
         print(output)
 finally:
     for p in reversed(children):

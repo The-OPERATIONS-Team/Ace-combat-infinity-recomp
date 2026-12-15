@@ -928,6 +928,8 @@ static uint32_t matching_call(const char* name, PPUContext* ctx, Guest g)
         uint32_t out = ARG(7), code = ARG(6);
         if (!range(g.size, out, 36)) return INVALID;
         if (code == 1) PPU_STW(g.base, out, peer.rtt);
+        else if (code == 2) PPU_STW(g.base, out, 100000000);
+        else if (code == 6) PPU_STW(g.base, out, 0);
         else if (code == 3) {
             memset(g.base + out, 0, 36);
             memcpy(g.base + out, peer.npid, 17);
@@ -959,6 +961,7 @@ int game_matching_hle(const char* name, PPUContext* ctx, uint8_t* base, uint64_t
     AcquireSRWLockExclusive(&lock);
     ctx->r[3] = (uint64_t)(int64_t)(int32_t)matching_call(name + sizeof(prefix) - 1, ctx,
                                                         (Guest){base, size});
+    if ((int32_t)ctx->r[3]<0) fprintf(stderr,"[NP2] %s failed %08x.\n",name,(uint32_t)ctx->r[3]);
     ReleaseSRWLockExclusive(&lock);
     return 1;
 }
@@ -1066,12 +1069,19 @@ int game_matching_poll(MatchingEvent* event)
         size_t size = sizeof(local_reply);
         if (req->job && !rpcn_job_result(req->job, 0, &reply, &size)) continue;
         if (!req->event.error) req->event.error = decode_reply(req, reply, size);
+        if (req->command == SEARCH_ROOM && !req->event.error)
+            fprintf(stderr, "[NP2] Search returned %u room(s).\n", PPU_LW(req->data.bytes, 8));
+        if (req->command == JOIN_ROOM && req->event.error)
+            fprintf(stderr, "[NP2] Join failed 0x%08x.\n", req->event.error);
         rpcn_job_release(req->job);
         req->job = NULL;
         if (!req->event.error && req->data.size) {
             if (req->command == CREATE_ROOM || req->command == JOIN_ROOM) {
                 uint32_t at = PPU_LW(req->data.bytes, 0);
                 context.room = PPU_LD(req->data.bytes, at + 16);
+                fprintf(stderr, "[NP2] %s room %llu (%u members).\n",
+                        req->command == JOIN_ROOM ? "Joined" : "Created",
+                        (unsigned long long)context.room, PPU_LW(req->data.bytes, at + 40));
             } else if (req->command == LEAVE_ROOM) { context.room = 0; p2p_reset(); }
             req->event.key = next_key++;
             if (!next_key) next_key = 1;

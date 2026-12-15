@@ -160,11 +160,13 @@ The local game server integration covers startup and menu HTTP calls. With RPCN 
 
 ### Peer networking
 
-Online play uses IPv4 UDP port 3658 for both RPCN endpoint registration (server UDP 3657) and peer traffic. Leave `BindAddress` under `[RPCN]` blank to follow the local interface used by RPCN. Set a local IPv4 address only to select a specific interface. Close other applications using the same address and UDP port before starting. Offline mode needs no UDP listener.
+Online play uses IPv4 UDP port 3658 for both RPCN endpoint registration (server UDP 3657) and peer traffic. Leave `BindAddress` under `[RPCN]` blank to follow the local interface used by RPCN. Set a local IPv4 address only to select a specific interface. If RPCS3 already owns UDP 3658 on the same machine, automatic binding keeps a separate Internet endpoint and uses `127.0.0.2:3658` for traffic to the local RPCS3 host. Offline mode needs no UDP listener.
 
-The runtime honors explicit Matching2 signaling options. When the game registers a signaling callback without providing a topology, room creation requests a mesh. The log reports UDP registration, peer establishment (`0x5102`) and disconnection (`0x5101`). Virtual datagram ports carry game traffic only for established room peers. There is no relay fallback.
+The runtime honors explicit Matching2 signaling options. When the game registers a signaling callback without providing a topology, room creation requests a mesh. The log reports UDP registration, peer establishment (`0x5102`) and disconnection (`0x5101`). Room search uses sceNpSignaling to resolve the owner through RPCN, then exchanges probe datagrams over the verified SIGN connection before joining. Lobby traffic uses RPCS3-compatible U2S0 streams on the same UDP socket. The log distinguishes RPCN membership ([NP2]), peer establishment ([P2P]) and stream negotiation ([U2S]). There is no relay fallback.
 
-The integration test uses two processes with separate accounts and loopback addresses. It exercises room search, join notifications, local member attribute 0x59, signaling callbacks, mapped and peer addresses, bidirectional datagrams, and room exit. Internet NAT traversal, interoperability with RPCS3, and a full multiplayer sortie remain unverified.
+On the same machine, ACI caches its IPv4 address pair before resolving the room host. The runtime refreshes that pair before the pre-join probe after switching to loopback. The RPCS3 host can then match the probe and the lobby stream to the guest's member slot and send its room status. A recompiled guest and a co-resident RPCS3 host reached the two-player lobby in a live test.
+
+The integration test uses two processes with separate accounts and loopback addresses. It exercises room search, join notifications, local member attribute 0x59, signaling callbacks, mapped and peer addresses, bidirectional datagrams, bidirectional streams, and room exit.
 
 Use a disposable RPCN protocol 32 server directory containing `rpcn.exe` and `cert.pem`. Configure 127.0.0.1 TCP 43133, UDP 3657, account creation, and world 65537 for NPWR04428_00. The test starts and stops the server and creates two accounts in its database. Run from a Windows developer shell with Clang and Python, keeping assertions enabled.
 
