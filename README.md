@@ -155,7 +155,22 @@ With both `[RPCN] Host` and `[GameServer] Url` configured, the game reads and wr
 
 The local game server integration covers startup and menu HTTP calls. With RPCN enabled, the runtime uses its Matching2 server and world lists, filtered room searches, and room creation, join, and leave requests. Configure the title's world in the RPCN server configuration. The local ACI-CN-RPCN fixture uses server 1 and world 65537 for `NPWR04428_00`.
 
-Room matchmaking and member join/leave notifications have been verified with two local RPCN accounts through the runtime's Matching2 interface. Peer signaling and multiplayer sorties still need implementation.
+### Peer networking
+
+Online play uses IPv4 UDP port 3658 for both RPCN endpoint registration (server UDP 3657) and peer traffic. Leave `BindAddress` under `[RPCN]` blank to follow the local interface used by RPCN. Set a local IPv4 address only to select a specific interface. Close other applications using the same address and UDP port before starting. Offline mode needs no UDP listener.
+
+The runtime honors explicit Matching2 signaling options. When the game registers a signaling callback without providing a topology, room creation requests a mesh. The log reports UDP registration, peer establishment (`0x5102`) and disconnection (`0x5101`). Virtual datagram ports carry game traffic only for established room peers. There is no relay fallback.
+
+The integration test uses two processes with separate accounts and loopback addresses. It exercises room search, join notifications, local member attribute 0x59, signaling callbacks, mapped and peer addresses, bidirectional datagrams, and room exit. Internet NAT traversal, interoperability with RPCS3, and a full multiplayer sortie remain unverified.
+
+Use a disposable RPCN protocol 32 server directory containing `rpcn.exe` and `cert.pem`. Configure 127.0.0.1 TCP 43133, UDP 3657, account creation, and world 65537 for NPWR04428_00. The test starts and stops the server and creates two accounts in its database. Run from a Windows developer shell with Clang and Python, keeping assertions enabled.
+
+```powershell
+New-Item -ItemType Directory -Force Build/Temp
+clang -std=c11 -Igen gen/config.c gen/rpcn.c gen/game_matching.c gen/game_p2p.c tests/p2p-probe.c -o Build/Temp/p2p-probe.exe -lws2_32 -lsecur32 -lcrypt32 -lbcrypt
+python tests/test-p2p.py Build/Temp/http-integration/rpcn Build/Temp/p2p-probe.exe
+python tests/test-p2p.py Build/Temp/http-integration/rpcn Build/Temp/p2p-probe.exe default-mesh
+```
 
 ## Legal
 

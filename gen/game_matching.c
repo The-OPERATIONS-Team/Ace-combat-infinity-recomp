@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "game_matching.h"
+#include "game_p2p.h"
 #include "matching_proto.h"
 #include "rpcn.h"
 
@@ -38,6 +39,7 @@ typedef struct {
     uint16_t id, servers[MAX_SERVERS];
     uint32_t started, callback, argument, context_event;
     uint32_t room_callback, room_argument, request_callback, request_argument;
+    uint32_t signal_callback, signal_argument;
     uint16_t app_request_id;
     uint64_t room;
     unsigned server_count;
@@ -47,6 +49,51 @@ typedef struct {
 
 static SRWLOCK lock = SRWLOCK_INIT;
 static Context context;
+
+// The game resolves a signaling member against the last room snapshot before
+// using its address. Keep no pointers into the short-lived event arena.
+typedef struct {
+    uint16_t id;
+    uint8_t member[80], attribute[24], payload[64];
+    uint32_t length;
+} LocalMember;
+static LocalMember members_cache[MAX_ITEMS];
+
+static LocalMember* cached_member(uint16_t id)
+{
+    for (unsigned i = 0; i < MAX_ITEMS; i++)
+        if (members_cache[i].id == id) return &members_cache[i];
+    return NULL;
+}
+
+static void cache_member(uint8_t* bytes, uint32_t at)
+{
+    uint16_t id = PPU_LH(bytes, at + 56);
+    LocalMember* m = cached_member(id);
+    if (!m) m = cached_member(0);
+    if (!m || !id) return;
+    *m = (LocalMember){.id = id};
+    memcpy(m->member, bytes + at, 80);
+    PPU_STW(m->member, 0, 0);
+    memset(m->member + 40, 0, 8);
+    PPU_STW(m->member, 60, 0);
+    memset(m->member + 72, 0, 8);
+    uint32_t attr = PPU_LW(bytes, at + 72);
+    if (!attr || PPU_LH(bytes, attr + 8) != 0x59) return;
+    uint32_t len = PPU_LW(bytes, attr + 16);
+    if (len > sizeof(m->payload)) return;
+    memcpy(m->attribute, bytes + attr, 24);
+    memcpy(m->payload, bytes + PPU_LW(bytes, attr + 12), len);
+    m->length = len;
+}
+
+static void cache_room(uint8_t* bytes, uint32_t at)
+{
+    memset(members_cache, 0, sizeof(members_cache));
+    uint32_t first = PPU_LW(bytes, at + 36);
+    for (unsigned i = 0; i < PPU_LW(bytes, at + 40); i++)
+        cache_member(bytes, first + i * 80);
+}
 static Request requests[MAX_REQUESTS];
 static uint32_t next_request = 1, next_key = 0x1000;
 static uint16_t next_context = 1;
@@ -79,6 +126,7 @@ static void clear_context(void)
 {
     rpcn_job_release(context.discovery);
     for (unsigned i = 0; i < MAX_REQUESTS; i++) clear_request(&requests[i]);
+    p2p_reset();
     context = (Context){0};
 }
 
@@ -359,6 +407,34 @@ static uint32_t rpcn_error(unsigned code)
     }
 }
 
+static void connect_member(uint8_t* bytes, uint32_t at, PbView address)
+{
+    PbField f[3];
+    if (!pb_record(address, f, 3) || f[1].bytes.size != 4) return;
+    uint64_t port = pb_unwrap(f[2]);
+    if (port && port <= UINT16_MAX)
+        p2p_join(PPU_LH(bytes, at + 56), (char*)bytes + at + 4, f[1].bytes.data, (uint16_t)port);
+}
+
+static void room_peers(uint8_t* bytes, uint32_t at, PbView reply)
+{
+    PbView records[MAX_ITEMS];
+    unsigned count = collect(reply, 2, records, MAX_ITEMS);
+    uint32_t first = PPU_LW(bytes, at + 36), members = PPU_LW(bytes, at + 40);
+    p2p_reset();
+    cache_room(bytes, at);
+    if (count > MAX_ITEMS) return;
+    for (unsigned i = 0; i < count; i++) {
+        PbField f[3];
+        if (!pb_record(records[i], f, 3)) continue;
+        uint64_t id = pb_unwrap(f[1]);
+        for (unsigned j = 0; j < members; j++) {
+            uint32_t cur = first + j * 80;
+            if (PPU_LH(bytes, cur + 56) == id) connect_member(bytes, cur, f[2].bytes);
+        }
+    }
+}
+
 static uint32_t decode_reply(Request* request, const uint8_t* reply, size_t size)
 {
     unsigned command = request->command;
@@ -408,6 +484,8 @@ static uint32_t decode_reply(Request* request, const uint8_t* reply, size_t size
     uint32_t at = allocate(data, command == GET_MEMBER ? 80 : 72, 8);
     point(data, 0, at);
     int valid = command == GET_MEMBER ? member(data, at, msg, 1) : internal_room(data, at, msg);
+    if (valid && !data->error && (command == JOIN_ROOM || command == CREATE_ROOM))
+        room_peers(data->bytes, at, (PbView){reply + 5, size - 5});
     return valid ? 0 : SERVER_FAILURE;
 }
 
@@ -548,13 +626,15 @@ static void write_create(PbWriter* w, Guest g, uint32_t p)
     write_attrs(w, 15, g, p + 92, 1, 0);
     pb_wrapped(w, 16, g.base[p + 100]);
     uint32_t opt = word(g, p + 104);
-    if (opt) {
-        if (!range(g.size, opt, 8)) { w->error = 1; return; }
+    // RPCN omits endpoints without a topology. Default to mesh only when
+    // the game registered for signaling and omitted its options.
+    if (opt || context.signal_callback) {
+        if (opt && !range(g.size, opt, 8)) { w->error = 1; return; }
         uint8_t bytes[24];
         PbWriter sig = {bytes, 0, sizeof(bytes)};
-        pb_wrapped(&sig, 1, g.base[opt]);
-        pb_wrapped(&sig, 2, g.base[opt + 1]);
-        pb_wrapped(&sig, 3, half(g, opt + 2));
+        pb_wrapped(&sig, 1, opt ? g.base[opt] : 1);
+        pb_wrapped(&sig, 2, opt ? g.base[opt + 1] : 0);
+        pb_wrapped(&sig, 3, opt ? half(g, opt + 2) : 0);
         pb_message(w, 17, &sig);
     }
 }
@@ -782,6 +862,8 @@ static uint32_t matching_call(const char* name, PPUContext* ctx, Guest g)
     if (IS("ContextStop")) {
         rpcn_job_release(context.discovery);
         context.discovery = NULL;
+        p2p_reset();
+        context.room = 0;
         context.started = 0;
         context.server_count = 0;
         context.context_event = 0x6f03;
@@ -804,7 +886,55 @@ static uint32_t matching_call(const char* name, PPUContext* ctx, Guest g)
         context.app_request_id = half(g, opt + 12);
         return 0;
     }
-    if (IS("RegisterSignalingCallback")) return 0;
+    if (IS("GetRoomMemberDataInternalLocal")) {
+        LocalMember* m = cached_member((uint16_t)ARG(5));
+        if (!m || !m->id || !context.room || ctx->r[4] != context.room) return 0x80022336;
+        uint32_t out = ARG(8), buf = ARG(9);
+        if (ARG(7) && (ARG(7) != 1 || !range(g.size, ARG(6), 2) || half(g, ARG(6)) != 0x59))
+            return INVALID;
+        uint32_t needed = ARG(7) && PPU_LH(m->attribute, 8) ? 24 + m->length : 0;
+        if (!out) return needed;
+        if (!range(g.size, out, 80)) return INVALID;
+        if (needed && (ARG(10) < needed || !range(g.size, buf, needed))) return BUFFER_SMALL;
+        memcpy(g.base + out, m->member, 80);
+        if (needed) {
+            memcpy(g.base + buf, m->attribute, 24);
+            memcpy(g.base + buf + 24, m->payload, m->length);
+            PPU_STW(g.base, buf + 12, m->length ? buf + 24 : 0);
+            PPU_STW(g.base, out + 72, buf);
+            PPU_STW(g.base, out + 76, 1);
+        }
+        return 0;
+    }
+    if (IS("RegisterSignalingCallback")) {
+        context.signal_callback = ARG(4);
+        context.signal_argument = ARG(5);
+        return 0;
+    }
+    if (IS("SignalingGetConnectionStatus") || IS("SignalingGetConnectionInfo")) {
+        PeerInfo peer = {0};
+        int found = context.room && context.room == ctx->r[4] && p2p_info(ARG(5), &peer);
+        if (IS("SignalingGetConnectionStatus")) {
+            if (!range(g.size, ARG(6), 4) || (ARG(7) && !range(g.size, ARG(7), 4)) ||
+                (ARG(8) && !range(g.size, ARG(8), 2))) return INVALID;
+            PPU_STW(g.base, ARG(6), peer.status);
+            if (ARG(7)) memcpy(g.base + ARG(7), &peer.ip, 4);
+            if (ARG(8)) PPU_STH(g.base, ARG(8), peer.port);
+            return found ? 0 : 0x8002a80e;
+        }
+        if (!found) return 0x8002a80e;
+        uint32_t out = ARG(7), code = ARG(6);
+        if (!range(g.size, out, 36)) return INVALID;
+        if (code == 1) PPU_STW(g.base, out, peer.rtt);
+        else if (code == 3) {
+            memset(g.base + out, 0, 36);
+            memcpy(g.base + out, peer.npid, 17);
+        } else if (code == 4 || code == 5) {
+            memcpy(g.base + out, code == 4 ? &peer.ip : &peer.mapped_ip, 4);
+            PPU_STH(g.base, out + 4, code == 4 ? peer.port : peer.mapped_port);
+        } else return NOT_SUPPORTED;
+        return 0;
+    }
     if (context.started != 1) return NOT_STARTED;
     if (IS("GetServerIdListLocal")) {
         uint32_t count = context.server_count;
@@ -837,7 +967,7 @@ static int room_notification(MatchingEvent* event)
     size_t size;
     unsigned type;
     while (rpcn_room_notification(&type, packet, sizeof(packet), &size)) {
-        if (!context.room || !context.room_callback) continue;
+        if (!context.room) continue;
         unsigned prefix = type == 0 ? 0 : 8;
         if (size < prefix + 4 || read_le(packet + prefix, 4) != size - prefix - 4) continue;
         PbView msg = {packet + prefix + 4, size - prefix - 4};
@@ -845,6 +975,7 @@ static int room_notification(MatchingEvent* event)
         if (!pb_record(msg, f, 6)) continue;
         uint64_t room = prefix ? read_le(packet, 8) : f[1].number;
         if (room != context.room) continue;
+        PbView address = f[3].bytes;
         if (type == 0) {
             msg = f[2].bytes;
             if (!pb_record(msg, f, 6)) continue;
@@ -882,7 +1013,18 @@ static int room_notification(MatchingEvent* event)
             if (opt[2].number) memcpy(data->bytes + at, opt[1].bytes.data, (size_t)opt[2].number);
             PPU_STW(data->bytes, at + 16, (uint32_t)opt[2].number);
         }
-        if (type == 2) context.room = 0;
+        uint32_t record = PPU_LW(data->bytes, 0);
+        if (type == 0 || type == 4) cache_member(data->bytes, record);
+        if (type == 3) cache_room(data->bytes, record);
+        if (type == 0) connect_member(data->bytes, record, address);
+        if (type == 1) {
+            uint16_t id = PPU_LH(data->bytes, record + 56);
+            LocalMember* m = cached_member(id);
+            if (m) m->id = 0;
+            p2p_leave(id);
+        }
+        if (type == 2) { context.room = 0; p2p_reset(); }
+        if (!context.room_callback) { clear_request(req); continue; }
         req->used = req->delivered = 1;
         req->event = (MatchingEvent){.callback = context.room_callback,
             .argument = context.room_argument, .context = context.id,
@@ -919,7 +1061,7 @@ int game_matching_poll(MatchingEvent* event)
             if (req->command == CREATE_ROOM || req->command == JOIN_ROOM) {
                 uint32_t at = PPU_LW(req->data.bytes, 0);
                 context.room = PPU_LD(req->data.bytes, at + 16);
-            } else if (req->command == LEAVE_ROOM) context.room = 0;
+            } else if (req->command == LEAVE_ROOM) { context.room = 0; p2p_reset(); }
             req->event.key = next_key++;
             if (!next_key) next_key = 1;
             req->event.size = req->data.size;
@@ -931,6 +1073,18 @@ int game_matching_poll(MatchingEvent* event)
         return 1;
     }
     int ready = room_notification(event);
+    if (!ready && context.room && context.signal_callback) {
+        uint16_t member;
+        uint32_t error;
+        int code = p2p_event(&member, &error);
+        if (code) {
+            fprintf(stderr, "[P2P] Member %u event 0x%04x error 0x%08x.\n", member, code, error);
+            *event = (MatchingEvent){.callback = context.signal_callback,
+                .argument = context.signal_argument, .context = context.id, .room = context.room,
+                .member = member, .event = code, .error = error};
+            ready = 1;
+        }
+    }
     ReleaseSRWLockExclusive(&lock);
     return ready;
 }

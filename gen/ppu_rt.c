@@ -11,6 +11,7 @@
 #include "game_http.h"
 #include "game_tus.h"
 #include "game_matching.h"
+#include "game_p2p.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4229,7 +4230,9 @@ static int misc_hle(const char* name, PPUContext* ctx){
         while (game_matching_poll(&matching_event)) {
             MatchingEvent* e = &matching_event;
             if (!e->callback) continue;
-            if (e->event >= 0x6f00)
+            if (e->event == 0x5101 || e->event == 0x5102)
+                sysutil_call_guest7(e->callback,e->context,e->room,e->member,e->event,e->error,e->argument,0);
+            else if (e->event >= 0x6f00)
                 sysutil_call_guest5(e->callback,e->context,e->event,11,e->error,e->argument);
             else
                 sysutil_call_guest7(e->callback,e->context,e->room ? e->room : e->request,
@@ -4373,6 +4376,13 @@ static int misc_hle(const char* name, PPUContext* ctx){
         if(szp) PPU_STW(g_base,szp,want);
         R(3)=0; return 1; }
 
+    if (IS("sceNpUtilCmpNpId") && rpcn_enabled()) {
+        uint32_t a = (uint32_t)R(3), b = (uint32_t)R(4);
+        if (!a || !b || (uint64_t)a+17 > g_size || (uint64_t)b+17 > g_size)
+            R(3) = 0x8002ab01u;
+        else R(3) = _strnicmp((char*)g_base+a,(char*)g_base+b,17) ? 0x8002ab0fu : 0;
+        return 1;
+    }
     if (game_matching_hle(name,ctx,g_base,g_size)) return 1;
     if (IS("sceNpMatching2CreateContext")){
         if(R(6)) PPU_STH(g_base,(uint32_t)R(6),1);
@@ -4873,6 +4883,11 @@ static void ppu_hle_body(uint32_t nid, const char* lib, const char* name, PPUCon
     (void)nid;(void)base;
     PPU_STD(base,(uint32_t)ctx->r[1]+40,ctx->r[2]);
     g_curhle = name;
+    if (!strcmp(lib, "sys_net") && rpcn_enabled()) {
+        static __declspec(thread) uint32_t net_errno;
+        if (!net_errno) net_errno = guest_alloc_hi(16, 16);
+        if (p2p_socket(name, ctx, base, g_size, net_errno)) return;
+    }
 
     {
         static int mon=-1; if(mon<0) mon=config_advanced("PS3_HLEMON")?1:0;

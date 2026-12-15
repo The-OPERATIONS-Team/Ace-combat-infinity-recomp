@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "rpcn.h"
+#include "game_p2p.h"
 #include "config.h"
 
 enum {
@@ -532,7 +533,10 @@ static int login(RpcnConnection* conn, const RpcnConfig* cfg, RpcnProfile* info)
         ok = read_string(reply, size, &pos, info->name, sizeof(info->name)) &&
              read_string(reply, size, &pos, info->avatar, sizeof(info->avatar)) &&
              size - pos >= 8;
-        if (ok) memcpy(info->npid, cfg->npid, npid_len);
+        if (ok) {
+            memcpy(info->npid, cfg->npid, npid_len);
+            p2p_start(conn->socket, get_le(reply + pos, 8), info->npid);
+        }
     }
     free(reply);
     return ok;
@@ -615,6 +619,7 @@ static DWORD WINAPI session_main(void* unused)
     fprintf(stderr, "[RPCN] Signed in (protocol %u); network clock synchronized.\n", RPCN_PROTOCOL);
 
     for (;;) {
+        p2p_tick();
         char service[sizeof(ticket.service)];
         unsigned char cookie[RPCN_COOKIE_MAX];
         size_t count = 0;
@@ -665,6 +670,7 @@ close:
     if (conn.have_context) DeleteSecurityContext(&conn.context);
     if (conn.have_creds) FreeCredentialsHandle(&conn.creds);
     if (conn.socket != INVALID_SOCKET) closesocket(conn.socket);
+    p2p_stop();
     if (winsock) WSACleanup();
 
     AcquireSRWLockExclusive(&session_lock);
