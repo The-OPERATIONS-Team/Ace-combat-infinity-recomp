@@ -2892,6 +2892,36 @@ static void gcm_call_guest(uint32_t opd, uint64_t arg){
     PPCFunc f=ppu_lookup(code); if(f) f(c,g_base);
     free(c);
 }
+static int gcm_complete_mlaa(uint32_t opd, uint32_t cause){
+    /* NPUB31347 copies the render target before this in-place SPU MLAA pass. */
+    enum { MLAA_HANDLER = 0x461448, MLAA_REQUEST = 4808, MLAA_DONE = 44 };
+    uint64_t request = (uint64_t)cause + MLAA_REQUEST;
+    if(!opd || (uint64_t)opd+8>g_size || PPU_LW(g_base,opd)!=MLAA_HANDLER ||
+       !cause || (cause&3) || request+MLAA_DONE+4>g_size) return 0;
+
+    uint32_t job=(uint32_t)request, count=PPU_LW(g_base,job);
+    uint32_t desc=PPU_LW(g_base,job+20), done=job+MLAA_DONE;
+    if(!count || count>16 || !desc || (desc&3) || (uint64_t)desc+count*64>g_size ||
+       PPU_LW(g_base,desc+8)!=done) return 0;
+    uint32_t label=PPU_LW(g_base,desc+4);
+    if(!gcm_label_ea || label<gcm_label_ea || label-gcm_label_ea>=0x4000 || (label&15)) return 0;
+    for(uint32_t i=0;i<count;i++){
+        uint32_t tile=desc+i*64, src=PPU_LW(g_base,tile+12);
+        if(!src || src!=PPU_LW(g_base,tile+16)) return 0;
+    }
+
+    /* Publish both signals without queuing SPU writes to the copied image. */
+    uint32_t seq=PPU_LW(g_base,desc);
+    InterlockedExchange((volatile LONG*)(g_base+label),(LONG)__builtin_bswap32(seq));
+    InterlockedExchange((volatile LONG*)(g_base+done),(LONG)__builtin_bswap32(1));
+    static int logged;
+    if(!logged){
+        logged=1;
+        fprintf(stderr,"[GCM] Presenting the copied image without SPU MLAA.\n");
+    }
+    return 1;
+}
+
 static DWORD WINAPI gcm_vblank_main(LPVOID p){
     (void)p;
     g_fifo_htid = GetCurrentThreadId();
@@ -2948,6 +2978,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
           else if(fw_kind==FW_ACQ) fa_acq+=dw;
           else if(fw_kind==FW_JTS) fa_jts+=dw;
           else fa_game+=dw; }
+        rsxvk_pump_tick();
         if(gcm_ctrl_ea){
             uint32_t put=PPU_LW(g_base,gcm_ctrl_ea+0);
             uint32_t get=PPU_LW(g_base,gcm_ctrl_ea+4);
@@ -3070,13 +3101,10 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
                             static int n3; if(n3++<16 || gcm_log)
                                 fprintf(stderr,"[GCM] %lu user-interrupt cause=0x%x handler=0x%x\n",
                                         (unsigned long)GetTickCount(),arg,gcm_user_handler_opd);
-                            { static int nocb=-1;
+                            if(!gcm_complete_mlaa(gcm_user_handler_opd,arg)){
+                              static int nocb=-1;
                               if(nocb<0) nocb=config_advanced("PS3_GCM_NOUSERCB")?1:0;
                               if(!nocb) gcm_call_guest(gcm_user_handler_opd,arg); }
-                            { static int forceblit=-1;
-                              if(forceblit<0) forceblit=config_advanced("PS3_GCM_BLITDONE")?1:0;
-                              if(forceblit && (uint64_t)arg+4808+48<=g_size && arg)
-                                PPU_STW(g_base,arg+4808+44,1); }
                         }
                         else if(m==0xe924||m==0xe944){
                             gcm_flip_status=1; InterlockedExchange(&gcm_flip_buf,(LONG)arg);
