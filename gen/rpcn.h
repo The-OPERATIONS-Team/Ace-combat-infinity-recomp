@@ -27,5 +27,6 @@ typedef struct RpcnJob RpcnJob;
 RpcnJob* rpcn_submit(unsigned command, const void* body, size_t size, size_t reply_capacity);
 int rpcn_job_result(RpcnJob* job, int wait, const unsigned char** reply, size_t* size);
 void rpcn_job_release(RpcnJob* job);
+int rpcn_room_notification(unsigned* type, void* bytes, size_t capacity, size_t* size);
 
 #endif

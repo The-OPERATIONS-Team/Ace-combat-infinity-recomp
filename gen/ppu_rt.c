@@ -10,6 +10,7 @@
 #include "rpcn.h"
 #include "game_http.h"
 #include "game_tus.h"
+#include "game_matching.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4224,6 +4225,16 @@ static int misc_hle(const char* name, PPUContext* ctx){
             else fprintf(stderr,"[RPCN] NP ticket request failed (0x%08x).\n",(uint32_t)ticket_result);
             sysutil_call_guest(g_np_cb,255,(uint64_t)(int64_t)ticket_result,g_np_arg);
         }
+        MatchingEvent matching_event;
+        while (game_matching_poll(&matching_event)) {
+            MatchingEvent* e = &matching_event;
+            if (!e->callback) continue;
+            if (e->event >= 0x6f00)
+                sysutil_call_guest5(e->callback,e->context,e->event,11,e->error,e->argument);
+            else
+                sysutil_call_guest7(e->callback,e->context,e->room ? e->room : e->request,
+                                    e->event,e->key,e->error,e->size,e->argument);
+        }
         for(;;){
             M2Req r; int have=0;
             EnterCriticalSection(&g_lock);
@@ -4362,6 +4373,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
         if(szp) PPU_STW(g_base,szp,want);
         R(3)=0; return 1; }
 
+    if (game_matching_hle(name,ctx,g_base,g_size)) return 1;
     if (IS("sceNpMatching2CreateContext")){
         if(R(6)) PPU_STH(g_base,(uint32_t)R(6),1);
         R(3)=0; return 1; }

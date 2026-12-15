@@ -80,6 +80,7 @@ add_executable(game
   rpcn.c
   game_http.c
   game_tus.c
+  game_matching.c
   spu_rt.c
   spu_interp.c
   ../rsx/rsx_core.c

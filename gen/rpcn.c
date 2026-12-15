@@ -65,6 +65,28 @@ struct RpcnJob {
 static RpcnJob* job_head;
 static RpcnJob* job_tail;
 
+enum { ROOM_NOTIFICATIONS = 32, ROOM_PACKET_MAX = 65536 };
+typedef struct { uint8_t* data; size_t size; unsigned type; } Notification;
+static Notification room_notifications[ROOM_NOTIFICATIONS];
+static unsigned notification_read, notification_count;
+
+int rpcn_room_notification(unsigned* type, void* bytes, size_t capacity, size_t* size)
+{
+    AcquireSRWLockExclusive(&session_lock);
+    int ready = notification_count != 0;
+    if (ready) {
+        Notification* n = &room_notifications[notification_read];
+        *type = n->type;
+        *size = n->size <= capacity ? n->size : 0;
+        if (*size) memcpy(bytes, n->data, *size);
+        free(n->data);
+        notification_read = (notification_read + 1) % ROOM_NOTIFICATIONS;
+        notification_count--;
+    }
+    ReleaseSRWLockExclusive(&session_lock);
+    return ready;
+}
+
 void rpcn_job_release(RpcnJob* job)
 {
     if (job && InterlockedDecrement(&job->references) == 0)
@@ -405,6 +427,42 @@ static int discard(RpcnConnection* conn, size_t length, ULONGLONG deadline)
     return 1;
 }
 
+static int receive_notification(RpcnConnection* conn, const uint8_t* header, ULONGLONG deadline)
+{
+    unsigned type = (unsigned)get_le(header + 1, 2);
+    size_t size = (size_t)get_le(header + 3, 4) - RPCN_HEADER;
+    if (type > 4 || !size || size > ROOM_PACKET_MAX) return discard(conn, size, deadline);
+    uint8_t* bytes = malloc(size);
+    if (!bytes) return discard(conn, size, deadline);
+    if (!tls_read(conn, bytes, size, deadline)) { free(bytes); return 0; }
+    AcquireSRWLockExclusive(&session_lock);
+    if (notification_count < ROOM_NOTIFICATIONS) {
+        unsigned at = (notification_read + notification_count++) % ROOM_NOTIFICATIONS;
+        room_notifications[at] = (Notification){bytes, size, type};
+    } else {
+        free(bytes);
+        fprintf(stderr, "[RPCN] Room notification queue full.\n");
+    }
+    ReleaseSRWLockExclusive(&session_lock);
+    return 1;
+}
+
+static int read_idle_notification(RpcnConnection* conn)
+{
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(conn->socket, &readable);
+    struct timeval timeout = {0};
+    if (conn->plain_pos == conn->plain_size && !conn->cipher_size) {
+        int ready = select(0, &readable, NULL, NULL, &timeout);
+        if (ready <= 0) return ready == 0;
+    }
+    uint8_t header[RPCN_HEADER];
+    ULONGLONG deadline = GetTickCount64() + RPCN_IO_MS;
+    return read_header(conn, header, deadline) && header[0] == RPCN_NOTIFICATION &&
+           receive_notification(conn, header, deadline);
+}
+
 static int request(RpcnConnection* conn, unsigned command, const void* body, size_t size,
                    void* reply, size_t capacity, size_t* reply_size)
 {
@@ -420,7 +478,7 @@ static int request(RpcnConnection* conn, unsigned command, const void* body, siz
     while (read_header(conn, packet, deadline)) {
         size_t n = (size_t)get_le(packet + 3, 4) - RPCN_HEADER;
         if (packet[0] == RPCN_NOTIFICATION) {
-            if (!discard(conn, n, deadline)) return 0;
+            if (!receive_notification(conn, packet, deadline)) return 0;
             continue;
         }
         if (packet[0] != RPCN_REPLY || get_le(packet + 1, 2) != command ||
@@ -562,7 +620,7 @@ static DWORD WINAPI session_main(void* unused)
         size_t count = 0;
         AcquireSRWLockExclusive(&session_lock);
         if (!ticket.queued && !job_head)
-            SleepConditionVariableSRW(&session_ready, &session_lock, 1000, 0);
+            SleepConditionVariableSRW(&session_ready, &session_lock, 50, 0);
         int queued = ticket.queued;
         RpcnJob* job = NULL;
         if (queued) {
@@ -598,6 +656,7 @@ static DWORD WINAPI session_main(void* unused)
             if (!ok) break;
         }
         if (refresh && !sync_time(&conn)) break;
+        if (!queued && !job && !read_idle_notification(&conn)) break;
     }
     fprintf(stderr, "[RPCN] Session disconnected.\n");
 
@@ -625,6 +684,11 @@ close:
         rpcn_job_release(job);
     }
     job_tail = NULL;
+    while (notification_count) {
+        free(room_notifications[notification_read].data);
+        notification_read = (notification_read + 1) % ROOM_NOTIFICATIONS;
+        notification_count--;
+    }
     WakeAllConditionVariable(&session_ready);
     ReleaseSRWLockExclusive(&session_lock);
     return 0;

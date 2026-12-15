@@ -153,7 +153,9 @@ On first online sign-in, the game can ask to display its agreement. The runtime 
 
 With both `[RPCN] Host` and `[GameServer] Url` configured, the game reads and writes cloud saves and counters through RPCN Title User Storage (TUS). Use the same RPCN server and account to resume progress on another installation. An empty slot starts a new save. An RPCN or storage error is reported to the game.
 
-The local game server integration covers startup and menu HTTP calls. RPCN matchmaking rooms and P2P gameplay remain unimplemented.
+The local game server integration covers startup and menu HTTP calls. With RPCN enabled, the runtime uses its Matching2 server and world lists, filtered room searches, and room creation, join, and leave requests. Configure the title's world in the RPCN server configuration. The local ACI-CN-RPCN fixture uses server 1 and world 65537 for `NPWR04428_00`.
+
+Room matchmaking and member join/leave notifications have been verified with two local RPCN accounts through the runtime's Matching2 interface. Peer signaling and multiplayer sorties still need implementation.
 
 ## Legal
 
