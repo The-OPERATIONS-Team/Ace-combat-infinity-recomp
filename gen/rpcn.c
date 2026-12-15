@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "rpcn.h"
+#include "rpcn_password.h"
 #include "game_p2p.h"
 #include "config.h"
 
@@ -37,7 +38,7 @@ typedef struct {
 } RpcnConnection;
 
 typedef struct {
-    char host[256], port[6], npid[RPCN_NPID_SIZE], password[256], token[256];
+    char host[256], port[6], npid[RPCN_NPID_SIZE], password[RPCN_PASSWORD_SIZE], token[256];
     unsigned char legacy_pin[32];
     int have_legacy_pin;
 } RpcnConfig;
@@ -152,13 +153,13 @@ static int hex_digit(unsigned char c)
 static int read_config(RpcnConfig* cfg)
 {
     char pin[65];
+    const char* password = config_get("RPCN", "Password");
     if (!config_string("Host", cfg->host, sizeof(cfg->host)) ||
         !config_string("Port", cfg->port, sizeof(cfg->port)) ||
         !config_string("NpId", cfg->npid, sizeof(cfg->npid)) ||
-        !config_string("Password", cfg->password, sizeof(cfg->password)) ||
         !config_string("Token", cfg->token, sizeof(cfg->token)) ||
         !config_string("CertSha256", pin, sizeof(pin)) ||
-        !cfg->host[0] || !cfg->npid[0] || !cfg->password[0]) return 0;
+        !cfg->host[0] || !cfg->npid[0] || !password) return 0;
 
     if (!cfg->port[0]) memcpy(cfg->port, "31313", sizeof(cfg->port));
     char* end;
@@ -175,6 +176,7 @@ static int read_config(RpcnConfig* cfg)
         }
         cfg->have_legacy_pin = 1;
     }
+    rpcn_derive_password(password, cfg->password);
     return 1;
 }
 

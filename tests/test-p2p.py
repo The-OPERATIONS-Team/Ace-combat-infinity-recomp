@@ -42,16 +42,19 @@ try:
         d=base/('p2p-'+role)
         d.mkdir(exist_ok=True)
         who='AciM'+secrets.token_hex(4)
-        pw=secrets.token_hex(30)
+        pw=secrets.token_hex(30) if role=='host' else '  密码=;' + secrets.token_hex(72) + '  '
+        digest=hashlib.pbkdf2_hmac('sha3_256', pw.encode('utf-8'),
+            b"No matter where you go, everybody's connected.", 200_000).hex().upper()
         with socket.create_connection(('127.0.0.1',port),5) as raw, ctx.wrap_socket(raw,server_hostname='localhost') as sock:
             assert packet(sock)[3]==struct.pack('<I',32)
-            body=b'\0'.join([who.encode(),pw.encode(),who.encode(),b'https://example.invalid/avatar',who.encode()+b'@example.invalid',b''])
+            body=b'\0'.join([who.encode(),digest.encode(),who.encode(),b'https://example.invalid/avatar',who.encode()+b'@example.invalid',b''])
             sock.sendall(struct.pack('<BHIQ',0,2,15+len(body),1)+body)
             assert packet(sock)[3][0]==0
         # config.ini is resolved relative to the process image.
         (d/exe.name).write_bytes(exe.read_bytes())
         ip='127.0.0.2' if role=='host' else '127.0.0.3'
-        (d/'config.ini').write_text(f'[RPCN]\nBindAddress={ip}\nHost=127.0.0.1\nPort={port}\nNpId={who}\nPassword={pw}\n')
+        (d/'config.ini').write_text(f'[RPCN]\nBindAddress={ip}\nHost=127.0.0.1\nPort={port}\nNpId={who}\nPassword="{pw}"\n',
+                                   encoding='utf-8')
         log=base/('p2p-'+role+'.log')
         child=start(d/exe.name,[role,*sys.argv[3:]],d,log)
         if role=='host':

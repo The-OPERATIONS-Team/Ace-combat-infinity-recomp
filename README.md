@@ -129,12 +129,14 @@ Fill in the `[RPCN]` section to use RPCN protocol 32. Leave `Host` blank for off
 | `Host` | RPCN host name or IP address, without a scheme or port |
 | `Port` | RPCN TCP port. Defaults to `31313` |
 | `NpId` | RPCN account ID |
-| `Password` | Derived RPCN password value from the `Password` field in your own RPCS3 `rpcn.yml` |
+| `Password` | Original RPCN account password in plain text. Use double quotes if the password starts or ends with spaces |
 | `Token` | RPCN token if the server requires one |
 
 The client reads the server certificate on every TLS connection, including reconnects, and validates it before sending credentials. It uses Windows trust for CA-signed certificates. On the first connection to a self-signed server, it saves that certificate's SHA-256 fingerprint under `rpcn-trust` next to `game.exe`, with a separate record for each host and port. An existing `CertSha256` setting can seed the trust record. After a successful connection you can remove the setting from `config.ini`. If the server replaces its self-signed certificate, verify the replacement with the server operator, then delete the trust record named in the game log and connect again.
 
 During sign-in the runtime uses the RPCN account profile and network clock. Guest NP ticket requests return the bytes issued by RPCN.
+
+The client derives the RPCN login value in memory using the same algorithm as RPCS3. Replace any previously copied `rpcn.yml` password value with the original account password. Save `config.ini` as UTF-8 for passwords containing non-ASCII characters.
 
 ### ACI game server
 
@@ -168,7 +170,7 @@ Use a disposable RPCN protocol 32 server directory containing `rpcn.exe` and `ce
 
 ```powershell
 New-Item -ItemType Directory -Force Build/Temp
-clang -std=c11 -Igen gen/config.c gen/rpcn.c gen/game_matching.c gen/game_p2p.c tests/p2p-probe.c -o Build/Temp/p2p-probe.exe -lws2_32 -lsecur32 -lcrypt32 -lbcrypt
+clang -std=c11 -Igen gen/config.c gen/rpcn.c gen/rpcn_password.c gen/game_matching.c gen/game_p2p.c tests/p2p-probe.c -o Build/Temp/p2p-probe.exe -lws2_32 -lsecur32 -lcrypt32 -lbcrypt
 python tests/test-p2p.py Build/Temp/http-integration/rpcn Build/Temp/p2p-probe.exe
 python tests/test-p2p.py Build/Temp/http-integration/rpcn Build/Temp/p2p-probe.exe default-mesh
 ```

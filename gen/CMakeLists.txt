@@ -78,6 +78,7 @@ add_executable(game
   ppu_rt.c
   config.c
   rpcn.c
+  rpcn_password.c
   game_http.c
   game_tus.c
   game_matching.c
