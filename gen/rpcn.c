@@ -20,7 +20,8 @@ enum {
     RPCN_HEADER = 15, RPCN_PROTOCOL = 32, RPCN_BODY_MAX = 1024 * 1024 + 4096,
     RPCN_LOGIN = 0, RPCN_REQUEST_TICKET = 28, RPCN_GET_NETWORK_TIME = 37,
     RPCN_REPLY = 1, RPCN_NOTIFICATION = 2, RPCN_SERVER_INFO = 3,
-    RPCN_IO_MS = 5000
+    RPCN_IO_MS = 5000, RPCN_HEARTBEAT_MS = 5000,
+    RPCN_RETRY_INTERVAL_MS = 1500, RPCN_RETRY_WINDOW_MS = 15000
 };
 
 typedef struct {
@@ -31,6 +32,7 @@ typedef struct {
     unsigned char cipher[32768], plain[16384];
     size_t cipher_size, plain_pos, plain_size;
     uint64_t request_id;
+    ULONGLONG sign_in_deadline;
     int have_creds, have_context;
 } RpcnConnection;
 
@@ -175,18 +177,48 @@ static int read_config(RpcnConfig* cfg)
     return 1;
 }
 
-static SOCKET connect_socket(const RpcnConfig* cfg)
+static ULONGLONG io_deadline(const RpcnConnection* conn)
 {
-    ADDRINFOA hints = {0}, *addresses;
+    ULONGLONG end = GetTickCount64() + RPCN_IO_MS;
+    return conn->sign_in_deadline && conn->sign_in_deadline < end ? conn->sign_in_deadline : end;
+}
+
+static ADDRINFOEXW* resolve_host(const RpcnConfig* cfg, ULONGLONG end)
+{
+    wchar_t host[ARRAYSIZE(cfg->host)], port[ARRAYSIZE(cfg->port)];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cfg->host, -1, host, ARRAYSIZE(host)) ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cfg->port, -1, port, ARRAYSIZE(port)))
+        return NULL;
+    ADDRINFOEXW hints = {0}, *addresses = NULL;
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
-    if (getaddrinfo(cfg->host, cfg->port, &hints, &addresses) != 0)
-        return INVALID_SOCKET;
+    OVERLAPPED overlapped = {.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL)};
+    if (!overlapped.hEvent) return NULL;
+    HANDLE query = NULL;
+    int rc = GetAddrInfoExW(host, port, NS_DNS, NULL, &hints, &addresses,
+                           NULL, &overlapped, NULL, &query);
+    if (rc == WSA_IO_PENDING) {
+        ULONGLONG now = GetTickCount64();
+        if (WaitForSingleObject(overlapped.hEvent, now < end ? (DWORD)(end - now) : 0) != WAIT_OBJECT_0) {
+            GetAddrInfoExCancel(&query);
+            WaitForSingleObject(overlapped.hEvent, INFINITE);
+        }
+        rc = GetAddrInfoExOverlappedResult(&overlapped);
+    }
+    CloseHandle(overlapped.hEvent);
+    if (!rc) return addresses;
+    if (addresses) FreeAddrInfoExW(addresses);
+    return NULL;
+}
 
+static SOCKET connect_socket(const RpcnConnection* conn, const RpcnConfig* cfg)
+{
+    ULONGLONG end = io_deadline(conn);
+    ADDRINFOEXW* addresses = resolve_host(cfg, end);
+    if (!addresses) return INVALID_SOCKET;
     SOCKET connected = INVALID_SOCKET;
-    ULONGLONG end = GetTickCount64() + RPCN_IO_MS;
-    for (const ADDRINFOA* a = addresses; a && GetTickCount64() < end; a = a->ai_next) {
+    for (const ADDRINFOEXW* a = addresses; a && GetTickCount64() < end; a = a->ai_next) {
         SOCKET s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (s == INVALID_SOCKET) continue;
 
@@ -197,12 +229,13 @@ static SOCKET connect_socket(const RpcnConfig* cfg)
         }
         int rc = connect(s, a->ai_addr, (int)a->ai_addrlen);
         if (rc != 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
-            fd_set writable;
+            fd_set writable, failed;
             FD_ZERO(&writable);
             FD_SET(s, &writable);
+            failed = writable;
             ULONGLONG now = GetTickCount64(), left = now < end ? end - now : 0;
             struct timeval timeout = {(long)(left / 1000), (long)(left % 1000) * 1000};
-            if (select(0, NULL, &writable, NULL, &timeout) == 1) {
+            if (select(0, NULL, &writable, &failed, &timeout) > 0 && FD_ISSET(s, &writable)) {
                 int error, size = sizeof(error);
                 if (!getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&error, &size) && !error)
                     rc = 0;
@@ -218,14 +251,18 @@ static SOCKET connect_socket(const RpcnConfig* cfg)
         }
         closesocket(s);
     }
-    freeaddrinfo(addresses);
+    FreeAddrInfoExW(addresses);
     return connected;
 }
 
-static int socket_send(SOCKET socket, const void* bytes, size_t size)
+static int socket_send(SOCKET socket, const void* bytes, size_t size, ULONGLONG deadline)
 {
     const char* data = bytes;
     while (size) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) return 0;
+        DWORD timeout = (DWORD)(deadline - now);
+        if (setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout))) return 0;
         int written = send(socket, data, (int)size, 0);
         if (written <= 0) return 0;
         data += written;
@@ -277,7 +314,7 @@ static int tls_check_pin(RpcnConnection* conn, const RpcnConfig* cfg)
 
 static int tls_connect(RpcnConnection* conn, const RpcnConfig* cfg)
 {
-    conn->socket = connect_socket(cfg);
+    conn->socket = connect_socket(conn, cfg);
     if (conn->socket == INVALID_SOCKET) return 0;
 
     SCHANNEL_CRED cfg_tls = {0};
@@ -294,7 +331,7 @@ static int tls_connect(RpcnConnection* conn, const RpcnConfig* cfg)
     ULONG attrs;
     const ULONG flags = ISC_REQ_STREAM | ISC_REQ_CONFIDENTIALITY |
                         ISC_REQ_INTEGRITY | ISC_REQ_ALLOCATE_MEMORY;
-    ULONGLONG deadline = GetTickCount64() + RPCN_IO_MS;
+    ULONGLONG deadline = io_deadline(conn);
     while (GetTickCount64() < deadline) {
         SecBuffer in[2] = {{(ULONG)conn->cipher_size, SECBUFFER_TOKEN, conn->cipher},
                            {0, SECBUFFER_EMPTY, NULL}};
@@ -308,7 +345,7 @@ static int tls_connect(RpcnConnection* conn, const RpcnConfig* cfg)
 
         if (result == SEC_E_OK || result == SEC_I_CONTINUE_NEEDED)
             conn->have_context = 1;
-        int sent = !out.cbBuffer || socket_send(conn->socket, out.pvBuffer, out.cbBuffer);
+        int sent = !out.cbBuffer || socket_send(conn->socket, out.pvBuffer, out.cbBuffer, deadline);
         if (out.pvBuffer) FreeContextBuffer(out.pvBuffer);
         if (!sent) return 0;
 
@@ -338,7 +375,7 @@ static int tls_connect(RpcnConnection* conn, const RpcnConfig* cfg)
     return 0;
 }
 
-static int tls_send(RpcnConnection* conn, const void* bytes, size_t size)
+static int tls_send(RpcnConnection* conn, const void* bytes, size_t size, ULONGLONG deadline)
 {
     const unsigned char* data = bytes;
     unsigned char record[32768];
@@ -353,7 +390,8 @@ static int tls_send(RpcnConnection* conn, const void* bytes, size_t size)
         };
         SecBufferDesc message = {SECBUFFER_VERSION, 4, buffers};
         if (EncryptMessage(&conn->context, 0, &message, 0) != SEC_E_OK ||
-            !socket_send(conn->socket, record, buffers[0].cbBuffer + buffers[1].cbBuffer + buffers[2].cbBuffer))
+            !socket_send(conn->socket, record, buffers[0].cbBuffer + buffers[1].cbBuffer + buffers[2].cbBuffer,
+                         deadline))
             return 0;
         data += amount;
         size -= amount;
@@ -459,7 +497,7 @@ static int read_idle_notification(RpcnConnection* conn)
         if (ready <= 0) return ready == 0;
     }
     uint8_t header[RPCN_HEADER];
-    ULONGLONG deadline = GetTickCount64() + RPCN_IO_MS;
+    ULONGLONG deadline = io_deadline(conn);
     return read_header(conn, header, deadline) && header[0] == RPCN_NOTIFICATION &&
            receive_notification(conn, header, deadline);
 }
@@ -473,9 +511,8 @@ static int request(RpcnConnection* conn, unsigned command, const void* body, siz
     put_le(packet + 1, command, 2);
     put_le(packet + 3, RPCN_HEADER + size, 4);
     put_le(packet + 7, id, 8);
-    if (!tls_send(conn, packet, sizeof(packet)) || !tls_send(conn, body, size)) return 0;
-
-    ULONGLONG deadline = GetTickCount64() + RPCN_IO_MS;
+    ULONGLONG deadline = io_deadline(conn);
+    if (!tls_send(conn, packet, sizeof(packet), deadline) || !tls_send(conn, body, size, deadline)) return 0;
     while (read_header(conn, packet, deadline)) {
         size_t n = (size_t)get_le(packet + 3, 4) - RPCN_HEADER;
         if (packet[0] == RPCN_NOTIFICATION) {
@@ -505,7 +542,7 @@ static int read_string(const unsigned char* data, size_t size, size_t* pos, char
 static int login(RpcnConnection* conn, const RpcnConfig* cfg, RpcnProfile* info)
 {
     unsigned char header[RPCN_HEADER], version[4];
-    ULONGLONG deadline = GetTickCount64() + RPCN_IO_MS;
+    ULONGLONG deadline = io_deadline(conn);
     if (!read_header(conn, header, deadline) || header[0] != RPCN_SERVER_INFO ||
         get_le(header + 3, 4) != RPCN_HEADER + sizeof(version) ||
         !tls_read(conn, version, sizeof(version), deadline) || get_le(version, 4) != RPCN_PROTOCOL) {
@@ -570,11 +607,16 @@ static int fetch_ticket(RpcnConnection* conn, const char* service, const void* c
     int received = request(conn, RPCN_REQUEST_TICKET, body, size + 4 + cookie_size,
                            reply, sizeof(reply), &reply_size);
     SecureZeroMemory(body, sizeof(body));
+    if (!received) {
+        SecureZeroMemory(reply, sizeof(reply));
+        return 0;
+    }
     uint32_t length = 0;
-    if (received && !reply[0] && reply_size >= 5 && get_le(reply + 1, 4) == reply_size - 5)
+    if (reply_size >= 5 && !reply[0] && get_le(reply + 1, 4) == reply_size - 5)
         length = (uint32_t)(reply_size - 5);
 
     AcquireSRWLockExclusive(&session_lock);
+    SecureZeroMemory(ticket.cookie, sizeof(ticket.cookie));
     if (length) memcpy(ticket.data, reply + 5, length);
     ticket.size = length;
     ticket.result = length ? (int32_t)length : (int32_t)0x8002a201u;
@@ -582,41 +624,36 @@ static int fetch_ticket(RpcnConnection* conn, const char* service, const void* c
     ticket.pending = 0;
     ReleaseSRWLockExclusive(&session_lock);
     SecureZeroMemory(reply, sizeof(reply));
-    return received;
+    return 1;
 }
 
-static DWORD WINAPI session_main(void* unused)
+static int run_session(const RpcnConfig* cfg, ULONGLONG retry_until)
 {
-    (void)unused;
-    RpcnConfig cfg = {0};
     RpcnProfile info = {0};
-    RpcnConnection conn = {.socket = INVALID_SOCKET};
-    WSADATA wsa;
-    int winsock = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
-
-    if (!read_config(&cfg)) {
-        fprintf(stderr, "[RPCN] Invalid settings. Set the host, NP ID and RPCN password value.\n");
-        goto close;
-    }
-    if (!winsock || !tls_connect(&conn, &cfg)) {
+    RpcnConnection conn = {.socket = INVALID_SOCKET, .sign_in_deadline = retry_until};
+    int signed_in = 0;
+    if (retry_until && GetTickCount64() >= retry_until) goto close;
+    if (!tls_connect(&conn, cfg)) {
         fprintf(stderr, "[RPCN] Could not establish verified TLS (check host, port and certificate).\n");
         goto close;
     }
-    if (!login(&conn, &cfg, &info)) {
+    if (!login(&conn, cfg, &info)) {
         fprintf(stderr, "[RPCN] Login failed.\n");
         goto close;
     }
-    SecureZeroMemory(&cfg, sizeof(cfg));
-
     if (!sync_time(&conn)) {
         fprintf(stderr, "[RPCN] Network time unavailable.\n");
         goto close;
     }
+    if (retry_until && GetTickCount64() >= retry_until) goto close;
+    conn.sign_in_deadline = 0;
     AcquireSRWLockExclusive(&session_lock);
     profile = info;
     status = RPCN_ONLINE;
+    signed_in = 1;
     ReleaseSRWLockExclusive(&session_lock);
-    fprintf(stderr, "[RPCN] Signed in (protocol %u); network clock synchronized.\n", RPCN_PROTOCOL);
+    fprintf(stderr, "[RPCN] %s (protocol %u); network clock synchronized.\n",
+            retry_until ? "Reconnected" : "Signed in", RPCN_PROTOCOL);
 
     for (;;) {
         p2p_tick();
@@ -632,14 +669,13 @@ static DWORD WINAPI session_main(void* unused)
             memcpy(service, ticket.service, sizeof(service));
             count = ticket.cookie_size;
             memcpy(cookie, ticket.cookie, count);
-            SecureZeroMemory(ticket.cookie, sizeof(ticket.cookie));
             ticket.queued = 0;
         } else if (job_head) {
             job = job_head;
             job_head = job->next;
             if (!job_head) job_tail = NULL;
         }
-        int refresh = GetTickCount64() - clock_at_sync >= 30000;
+        int refresh = GetTickCount64() - clock_at_sync >= RPCN_HEARTBEAT_MS;
         ReleaseSRWLockExclusive(&session_lock);
         if (queued) {
             int ok = fetch_ticket(&conn, service, cookie, count);
@@ -666,23 +702,25 @@ static DWORD WINAPI session_main(void* unused)
     fprintf(stderr, "[RPCN] Session disconnected.\n");
 
 close:
-    SecureZeroMemory(&cfg, sizeof(cfg));
     if (conn.have_context) DeleteSecurityContext(&conn.context);
     if (conn.have_creds) FreeCredentialsHandle(&conn.creds);
     if (conn.socket != INVALID_SOCKET) closesocket(conn.socket);
     p2p_stop();
-    if (winsock) WSACleanup();
-
     AcquireSRWLockExclusive(&session_lock);
-    if (ticket.pending) {
-        ticket.ready = 1;
-        ticket.result = (int32_t)0x8002aa0cu;
+    int retry = signed_in || GetTickCount64() < retry_until;
+    if (retry) {
+        if (ticket.pending) ticket.queued = 1;
+    } else {
+        if (ticket.pending) {
+            ticket.ready = 1;
+            ticket.result = (int32_t)0x8002aa0cu;
+        }
+        SecureZeroMemory(ticket.data, sizeof(ticket.data));
+        SecureZeroMemory(ticket.cookie, sizeof(ticket.cookie));
+        ticket.pending = ticket.queued = 0;
+        ticket.size = 0;
     }
-    SecureZeroMemory(ticket.data, sizeof(ticket.data));
-    SecureZeroMemory(ticket.cookie, sizeof(ticket.cookie));
-    ticket.pending = ticket.queued = 0;
-    ticket.size = 0;
-    status = RPCN_FAILED;
+    status = retry ? RPCN_RECONNECTING : RPCN_FAILED;
     while (job_head) {
         RpcnJob* job = job_head;
         job_head = job->next;
@@ -697,6 +735,36 @@ close:
     }
     WakeAllConditionVariable(&session_ready);
     ReleaseSRWLockExclusive(&session_lock);
+    if (retry_until && !retry) fprintf(stderr, "[RPCN] Reconnect timed out.\n");
+    return signed_in;
+}
+
+static DWORD WINAPI session_main(void* unused)
+{
+    (void)unused;
+    RpcnConfig cfg = {0};
+    WSADATA wsa;
+    int winsock = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    if (winsock && read_config(&cfg)) {
+        ULONGLONG retry_until = 0;
+        for (;;) {
+            if (run_session(&cfg, retry_until))
+                retry_until = GetTickCount64() + RPCN_RETRY_WINDOW_MS;
+            if (rpcn_status() != RPCN_RECONNECTING) break;
+            ULONGLONG now = GetTickCount64();
+            if (now < retry_until) {
+                ULONGLONG left = retry_until - now;
+                Sleep(left < RPCN_RETRY_INTERVAL_MS ? (DWORD)left : RPCN_RETRY_INTERVAL_MS);
+            }
+        }
+    } else {
+        fprintf(stderr, "[RPCN] Could not initialize networking or read RPCN settings.\n");
+        AcquireSRWLockExclusive(&session_lock);
+        status = RPCN_FAILED;
+        ReleaseSRWLockExclusive(&session_lock);
+    }
+    SecureZeroMemory(&cfg, sizeof(cfg));
+    if (winsock) WSACleanup();
     return 0;
 }
 
@@ -709,6 +777,7 @@ void rpcn_start(void)
 {
     AcquireSRWLockExclusive(&session_lock);
     if (status == RPCN_DISABLED || status == RPCN_FAILED) {
+        ticket.ready = 0;
         status = RPCN_CONNECTING;
         HANDLE worker = CreateThread(NULL, 0, session_main, NULL, 0, NULL);
         if (worker) CloseHandle(worker);
@@ -728,7 +797,7 @@ enum RpcnStatus rpcn_status(void)
 int rpcn_profile(RpcnProfile* out)
 {
     AcquireSRWLockShared(&session_lock);
-    int ready = status == RPCN_ONLINE;
+    int ready = status == RPCN_ONLINE || status == RPCN_RECONNECTING;
     if (ready) *out = profile;
     ReleaseSRWLockShared(&session_lock);
     return ready;
@@ -737,7 +806,7 @@ int rpcn_profile(RpcnProfile* out)
 uint64_t rpcn_network_time(void)
 {
     AcquireSRWLockShared(&session_lock);
-    uint64_t result = status == RPCN_ONLINE ?
+    uint64_t result = (status == RPCN_ONLINE || status == RPCN_RECONNECTING) ?
         time_at_sync + (GetTickCount64() - clock_at_sync) * 1000 : 0;
     ReleaseSRWLockShared(&session_lock);
     return result;
@@ -750,7 +819,7 @@ int rpcn_request_ticket(const char* service, const void* cookie, size_t size)
         (size && !cookie)) return 0;
 
     AcquireSRWLockExclusive(&session_lock);
-    int accepted = status == RPCN_ONLINE && !ticket.pending && !ticket.ready;
+    int accepted = (status == RPCN_ONLINE || status == RPCN_RECONNECTING) && !ticket.pending && !ticket.ready;
     if (accepted) {
         memcpy(ticket.service, service, length + 1);
         if (size) memcpy(ticket.cookie, cookie, size);

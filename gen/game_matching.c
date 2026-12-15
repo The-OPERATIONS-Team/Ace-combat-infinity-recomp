@@ -37,7 +37,7 @@ typedef struct {
 
 typedef struct {
     uint16_t id, servers[MAX_SERVERS];
-    uint32_t started, callback, argument, context_event;
+    uint32_t started, callback, argument, context_event, context_error;
     uint32_t room_callback, room_argument, request_callback, request_argument;
     uint32_t signal_callback, signal_argument;
     uint16_t app_request_id;
@@ -149,6 +149,7 @@ static int finish_discovery(int wait)
     rpcn_job_release(context.discovery);
     context.discovery = NULL;
     context.context_event = context.started ? 0x6f02 : 0x6f01;
+    context.context_error = context.started ? 0 : CONNECTION_CLOSED;
     return context.started != 0;
 }
 
@@ -867,6 +868,7 @@ static uint32_t matching_call(const char* name, PPUContext* ctx, Guest g)
         context.started = 0;
         context.server_count = 0;
         context.context_event = 0x6f03;
+        context.context_error = 0;
         for (unsigned i = 0; i < MAX_REQUESTS; i++) clear_request(&requests[i]);
         return 0;
     }
@@ -1039,10 +1041,19 @@ int game_matching_poll(MatchingEvent* event)
 {
     AcquireSRWLockExclusive(&lock);
     if (context.discovery) finish_discovery(0);
+    enum RpcnStatus session = rpcn_status();
+    if (context.started == 1 && (session == RPCN_RECONNECTING || session == RPCN_FAILED)) {
+        context.started = 0;
+        context.server_count = 0;
+        context.room = 0;
+        memset(members_cache, 0, sizeof(members_cache));
+        context.context_event = 0x6f03;
+        context.context_error = CONNECTION_CLOSED;
+    }
     if (context.context_event) {
         *event = (MatchingEvent){.callback = context.callback, .argument = context.argument,
             .context = context.id, .event = context.context_event,
-            .error = context.context_event == 0x6f01 ? CONNECTION_CLOSED : 0};
+            .error = context.context_error};
         context.context_event = 0;
         ReleaseSRWLockExclusive(&lock);
         return 1;

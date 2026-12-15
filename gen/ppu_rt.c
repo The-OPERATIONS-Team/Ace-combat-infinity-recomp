@@ -3635,6 +3635,7 @@ static uint32_t g_browser_cb, g_browser_event;
 static int g_netstart_phase;
 static DWORD g_netstart_t0;
 static uint32_t g_netstart_result;
+enum { NETSTART_TIMEOUT_MS = 22000 };
 static uint32_t g_np_cb, g_np_arg;
 static int g_np_status = -1;
 static int g_np_cb_fire;
@@ -4223,7 +4224,8 @@ static int misc_hle(const char* name, PPUContext* ctx){
             enum RpcnStatus rpcn = rpcn_status();
             int online = rpcn_enabled();
             if(g_netstart_result || (!online && GetTickCount()-g_netstart_t0>400) ||
-               (online && (rpcn==RPCN_ONLINE || rpcn==RPCN_FAILED))){
+               (online && (rpcn==RPCN_ONLINE || rpcn==RPCN_FAILED ||
+                           GetTickCount()-g_netstart_t0>=NETSTART_TIMEOUT_MS))){
                 if(online && rpcn!=RPCN_ONLINE && !g_netstart_result) g_netstart_result=0x80130182u;
                 g_netstart_phase=0;
                 g_np_status=g_netstart_result ? -1 : 3;
@@ -4232,9 +4234,11 @@ static int misc_hle(const char* name, PPUContext* ctx){
                 fprintf(stderr,"[NETCTL] netstart finished (0x%08x)\n",g_netstart_result);
             }
         }
-        if(rpcn_enabled() && g_np_status==3 && rpcn_status()!=RPCN_ONLINE){
+        /* Keep the guest signed in during the bounded retry. A failed retry delivers sign-out once. */
+        if(rpcn_enabled() && g_np_status==3 && rpcn_status()==RPCN_FAILED){
             g_np_status=-1;
             g_np_cb_fire=1;
+            fprintf(stderr,"[NETCTL] RPCN connection lost.\n");
         }
         for(;;){
             uint64_t st=0,pa=0; int have=0;
@@ -4276,7 +4280,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
             if (e->event == 0x5101 || e->event == 0x5102)
                 sysutil_call_guest7(e->callback,e->context,e->room,e->member,e->event,e->error,e->argument,0);
             else if (e->event >= 0x6f00)
-                sysutil_call_guest5(e->callback,e->context,e->event,11,e->error,e->argument);
+                sysutil_call_guest5(e->callback,e->context,e->event,e->error ? 10 : 11,e->error,e->argument);
             else
                 sysutil_call_guest7(e->callback,e->context,e->room ? e->room : e->request,
                                     e->event,e->key,e->error,e->size,e->argument);
@@ -4294,7 +4298,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
 
     if (IS("sceNpManagerGetStatus")){
         int state=g_np_status;
-        if(rpcn_enabled() && state==3 && rpcn_status()!=RPCN_ONLINE) state=-1;
+        if(rpcn_enabled() && state==3 && rpcn_status()==RPCN_FAILED) state=-1;
         if(R(3)) PPU_STW(g_base,(uint32_t)R(3),(uint32_t)state);
         R(3)=0; return 1;
     }
@@ -4404,7 +4408,8 @@ static int misc_hle(const char* name, PPUContext* ctx){
                !memchr(g_base+service,0,remaining<256 ? remaining : 256)){
                 R(3)=0x8002a015u; return 1;
             }
-            if(rpcn_status()!=RPCN_ONLINE){ R(3)=0x8002aa0cu; return 1; }
+            enum RpcnStatus state=rpcn_status();
+            if(state!=RPCN_ONLINE && state!=RPCN_RECONNECTING){ R(3)=0x8002aa0cu; return 1; }
             R(3)=rpcn_request_ticket((const char*)g_base+service,size ? g_base+cookie : NULL,size) ? 0 : 0x8002a00au;
             return 1;
         }
