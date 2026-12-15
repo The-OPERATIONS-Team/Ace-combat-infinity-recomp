@@ -1,3 +1,4 @@
+#include "config.h"
 #include "rsx.h"
 #include "gcm_state.h"
 #include "vk_draw.h"
@@ -36,7 +37,7 @@ static void trace_count(uint32_t m){
 }
 
 void rsx_decode_frame_mark(void){
-    if(g_trace<0) g_trace=getenv("PS3_RSXTRACE")?1:0;
+    if(g_trace<0) g_trace=config_advanced("PS3_RSXTRACE")?1:0;
     if(!g_trace) return;
     static long frame; frame++;
     if(frame>3 && (frame&63)!=0){ memset(g_hist,0,sizeof g_hist);
@@ -66,7 +67,7 @@ static void unknown_method(uint32_t m, uint32_t arg){
 void rsx_method(uint32_t m, uint32_t arg){
     if(g_cap_recording) cap_method(m,arg);
     RsxState* s=&g_rsx;
-    if(g_trace<0) g_trace=getenv("PS3_RSXTRACE")?1:0;
+    if(g_trace<0) g_trace=config_advanced("PS3_RSXTRACE")?1:0;
     if(g_trace) trace_count(m);
 
     if(m>=0x0b80&&m<0x0c00){
@@ -80,7 +81,7 @@ void rsx_method(uint32_t m, uint32_t arg){
                      s->vp_const_stamp[w>>2]=s->draw_serial;
                      g_vp_const_epoch++; }
         { static int lo=-2, hi;
-          if(lo==-2){ const char* e=getenv("PS3_RSX_CONSTLOG");
+          if(lo==-2){ const char* e=config_advanced("PS3_RSX_CONSTLOG");
               lo=-1; if(e){ lo=atoi(e); const char* d=strchr(e,'-');
                             hi=d?atoi(d+1):lo; } }
           if(lo>=0){ uint32_t ci=w>>2;
@@ -178,7 +179,7 @@ void rsx_method(uint32_t m, uint32_t arg){
     case 0x0320: s->blend_eq=arg; break;
     case 0x0324: s->color_mask=arg;
         { static long cmn; static int on=-1;
-          if(on<0) on=getenv("PS3_RSX_CMASKDBG")?1:0;
+          if(on<0) on=config_advanced("PS3_RSX_CMASKDBG")?1:0;
           if(on&&++cmn<=64)
             fprintf(stderr,"[GCMDEC] color_mask=0x%08x\n",arg); }
         break;
@@ -291,7 +292,7 @@ void rsx_method(uint32_t m, uint32_t arg){
     case 0x1ea8: s->zcull_control1=arg; break;
     case 0x1eac: s->scull_control=arg; break;
     case 0x1efc: s->vp_const_load=arg; s->vp_const_cursor=arg*4;
-        { static int lo=-2; if(lo==-2){ const char* e=getenv("PS3_RSX_CONSTLOG");
+        { static int lo=-2; if(lo==-2){ const char* e=config_advanced("PS3_RSX_CONSTLOG");
               lo=e?1:-1; }
           if(lo>0) fprintf(stderr,"[CONSTLOG] LOAD c[%u] (cursor=%u)\n",
                            arg,s->vp_const_cursor); }

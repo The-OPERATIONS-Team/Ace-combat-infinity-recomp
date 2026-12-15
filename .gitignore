@@ -1,4 +1,5 @@
 build/
+config.ini
 out/
 logs/
 __pycache__/

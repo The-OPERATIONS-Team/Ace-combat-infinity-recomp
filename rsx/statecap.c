@@ -1,3 +1,4 @@
+#include "config.h"
 #include "statecap.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -134,7 +135,7 @@ static void take(const char* why){
     g_rsxpend=1;
 
     write_reader(g_dir);
-    if(!getenv("PS3_SNAP_NORAM")){
+    if(!config_advanced("PS3_SNAP_NORAM")){
         dump_ram(g_dir);
         man("               (RAM done at %lu ms, %lu ms after the trigger)",
             (unsigned long)GetTickCount(),(unsigned long)(GetTickCount()-t0));
@@ -187,7 +188,7 @@ void statecap_request(const char* why){
 static DWORD WINAPI hotkey_thread(LPVOID p){
     (void)p;
     int key=VK_F8;
-    { const char* e=getenv("PS3_SNAP_KEY");
+    { const char* e=config_advanced("PS3_SNAP_KEY");
       if(e){ if((e[0]=='f'||e[0]=='F')&&e[1]){ int n=atoi(e+1);
                  if(n>=1&&n<=12) key=VK_F1+n-1; }
              else { int n=atoi(e); if(n>0) key=n; } } }
@@ -217,7 +218,7 @@ void statecap_init(uint8_t* base, uint64_t size){
     g_base=base; g_size=size;
     g_evt=CreateEvent(0,FALSE,FALSE,0);
     CreateThread(0,0,snap_thread,0,0,0);
-    if(!getenv("PS3_SNAP_NOKEY")) CreateThread(0,0,hotkey_thread,0,0,0);
+    if(!config_advanced("PS3_SNAP_NOKEY")) CreateThread(0,0,hotkey_thread,0,0,0);
     fprintf(stderr,"[SNAP] armed: press F8 in the game window (or drop snap.on) "
                    "for a full state snapshot into out/snap_NNN/\n");
 }

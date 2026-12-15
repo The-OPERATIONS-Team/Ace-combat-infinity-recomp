@@ -1,3 +1,4 @@
+#include "config.h"
 #include "fp_spirv.h"
 #include "fp_decode.h"
 #include "spv.h"
@@ -104,16 +105,16 @@ static int g_no_scale=-1, g_no_cond=-1, g_no_sat=-1, g_no_shadow=-1, g_no_clamp=
            g_no_fp16=0, g_killvis=0, g_nan_keep=0, g_no_flrnudge=0;
 static void dbg_env(void){
     if(g_no_scale>=0) return;
-    { const char* kv=getenv("PS3_RSX_KILLVIS");
+    { const char* kv=config_advanced("PS3_RSX_KILLVIS");
       g_killvis=kv?atoi(kv):0; if(kv&&!g_killvis) g_killvis=1; }
-    g_no_fp16 =getenv("PS3_FP_NOFP16")?1:0;
-    g_no_scale=getenv("PS3_FP_NOSCALE")?1:0;
-    g_no_cond =getenv("PS3_FP_NOCOND")?1:0;
-    g_no_sat  =getenv("PS3_FP_NOSAT")?1:0;
-    g_no_shadow=getenv("PS3_RSX_NOSHADOW")?1:0;
-    g_no_clamp=getenv("PS3_FP_NOCLAMP")?1:0;
-    g_nan_keep=getenv("PS3_FP_NANKEEP")?1:0;
-    g_no_flrnudge=getenv("PS3_FP_NOFLRNUDGE")?1:0;
+    g_no_fp16 =config_advanced("PS3_FP_NOFP16")?1:0;
+    g_no_scale=config_advanced("PS3_FP_NOSCALE")?1:0;
+    g_no_cond =config_advanced("PS3_FP_NOCOND")?1:0;
+    g_no_sat  =config_advanced("PS3_FP_NOSAT")?1:0;
+    g_no_shadow=config_advanced("PS3_RSX_NOSHADOW")?1:0;
+    g_no_clamp=config_advanced("PS3_FP_NOCLAMP")?1:0;
+    g_nan_keep=config_advanced("PS3_FP_NANKEEP")?1:0;
+    g_no_flrnudge=config_advanced("PS3_FP_NOFLRNUDGE")?1:0;
 }
 
 static uint32_t attr_load(FpCtx* c, uint32_t attr, int np){
@@ -215,7 +216,7 @@ static uint32_t g_visfp=0, g_cur_fphash=0;
 static void visreg_parse(void){
     if(g_visreg.n>=0) return;
     g_visreg.n=0;
-    const char* e=getenv("PS3_RSX_VISREG");
+    const char* e=config_advanced("PS3_RSX_VISREG");
     while(e&&*e&&g_visreg.n<3){
         int k=g_visreg.n, h=0;
         if(*e=='h'||*e=='H'){ h=1; e++; } else if(*e=='r'||*e=='R') e++;
@@ -252,7 +253,7 @@ static int g_pt_on=-2; static float g_pt_x, g_pt_y;
 static void pt_parse(void){
     if(g_pt_on!=-2) return;
     g_pt_on=0;
-    const char* e=getenv("PS3_RSX_PIXTRACE");
+    const char* e=config_advanced("PS3_RSX_PIXTRACE");
     if(e&&sscanf(e,"%f,%f",&g_pt_x,&g_pt_y)==2) g_pt_on=1;
 }
 static uint32_t pt_ptr(FpCtx* c, int rel){
@@ -407,7 +408,7 @@ static uint32_t shadow_cmp_d(FpCtx* c, uint32_t d, uint32_t ref, uint16_t op){
     SpvMod* m=&c->m;
     c->last_d=d;
     { static int sbi=0; static float sb=0;
-      if(!sbi){ sbi=1; const char* e=getenv("PS3_FP_SHADOWBIAS");
+      if(!sbi){ sbi=1; const char* e=config_advanced("PS3_FP_SHADOWBIAS");
                 if(e) sb=(float)atof(e); }
       if(sb!=0.0f) ref=spvb_bin(m,SpvOpFSub,m->t_f32,ref,spvm_cf(m,sb)); }
     uint32_t pass=spvb_bin(m,op,m->t_bool,d,ref);
@@ -593,7 +594,7 @@ int fp_translate(const FpProgramSrc* p, uint32_t* out, int cap, FpMeta* meta){
     memset(c,0,sizeof *c);
     memset(g_visreg_cap,0,sizeof g_visreg_cap);
     dbg_env();
-    { const char* e=getenv("PS3_RSX_VISFP");
+    { const char* e=config_advanced("PS3_RSX_VISFP");
       g_visfp=e?(uint32_t)strtoul(e,NULL,16):0;
       uint64_t h=0xcbf29ce484222325ull; const uint8_t* b=(const uint8_t*)p->words;
       for(size_t i=0;i<(size_t)p->nwords*4;i++){ h^=b[i]; h*=0x100000001b3ull; }
@@ -1090,8 +1091,8 @@ int fp_translate(const FpProgramSrc* p, uint32_t* out, int cap, FpMeta* meta){
                                       : (!c->wrote_r0&&c->wrote_h0);
       uint32_t col=spvb_load(m,m->t_vf[4],reg_var(c,from_h0,0));
       { static int va=-2, vg=0;
-        if(va==-2){ const char* e=getenv("PS3_RSX_VISATTR"); va=e?atoi(e):-1;
-                    vg=getenv("PS3_RSX_VISG")?1:0; }
+        if(va==-2){ const char* e=config_advanced("PS3_RSX_VISATTR"); va=e?atoi(e):-1;
+                    vg=config_advanced("PS3_RSX_VISG")?1:0; }
         if(va>=0&&va<16){
             uint32_t v=attr_load(c,(uint32_t)va,vg);
             uint32_t x=spvb_ext1(m,m->t_f32,GlslFAbs,
@@ -1121,7 +1122,7 @@ int fp_translate(const FpProgramSrc* p, uint32_t* out, int cap, FpMeta* meta){
           col=sel;
       }
       { static int svis=-1;
-        if(svis<0){ const char* e=getenv("PS3_RSX_SHADOWVIS"); svis=e?atoi(e):0; }
+        if(svis<0){ const char* e=config_advanced("PS3_RSX_SHADOWVIS"); svis=e?atoi(e):0; }
         if(svis&&c->last_shadow){
             uint32_t one=spvm_cf(m,1.0f), zero=spvm_cf(m,0.0f);
             if(svis==2)      col=spvb_construct4(m,
@@ -1132,7 +1133,7 @@ int fp_translate(const FpProgramSrc* p, uint32_t* out, int cap, FpMeta* meta){
                                                  c->last_shadow,one);
         } }
       static int mixdbg=-1;
-      if(mixdbg<0) mixdbg=getenv("PS3_RSX_FPMIX")?1:0;
+      if(mixdbg<0) mixdbg=config_advanced("PS3_RSX_FPMIX")?1:0;
       if(mixdbg){
           uint32_t g=spvm_cf4(m,0.0f,1.0f,0.0f,1.0f);
           col=spvb_ext3(m,m->t_vf[4],GlslFMix,col,g,spvm_cf4(m,0.5f,0.5f,0.5f,0.5f));

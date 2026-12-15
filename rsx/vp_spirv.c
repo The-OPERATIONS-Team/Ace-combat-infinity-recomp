@@ -1,3 +1,4 @@
+#include "config.h"
 #include "vp_spirv.h"
 #include <stdlib.h>
 #include "vp_decode.h"
@@ -455,7 +456,7 @@ int vp_translate(const VpProgram* p, uint32_t* out, int cap,
                 uint32_t c2=spvm_id(m);
                 { uint32_t ar[]={m->t_vf[2],c2,cx,cy}; spvm_b(m,SpvOpCompositeConstruct,ar,4); }
                 { static int th=-1;
-                  if(th<0) th=getenv("PS3_RSX_TXLHALF")?1:0;
+                  if(th<0) th=config_advanced("PS3_RSX_TXLHALF")?1:0;
                   if(th){
                     spvm_cap(m,SpvCapImageQuery);
                     uint32_t im=spvm_id(m);
@@ -554,7 +555,7 @@ int vp_translate(const VpProgram* p, uint32_t* out, int cap,
       spvb_store(m,ptr,pos); }
     { float pmax=63.0f;
       { static float e=-1.0f;
-        if(e<0.0f){ const char* s=getenv("PS3_RSX_PSIZEMAX");
+        if(e<0.0f){ const char* s=config_advanced("PS3_RSX_PSIZEMAX");
                     e=s?(float)atof(s):63.0f; if(e<=0.0f) e=63.0f; }
         pmax=e; }
       uint32_t ps = (outs&(1u<<6))

@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "rpcn.h"
+#include "config.h"
 
 enum {
     RPCN_HEADER = 15, RPCN_PROTOCOL = 32, RPCN_BODY_MAX = 1024 * 1024,
@@ -52,11 +53,13 @@ static struct {
     int32_t result;
 } ticket;
 
-static int env_string(const char* key, char* value, DWORD size)
+static int config_string(const char* key, char* value, size_t size)
 {
-    DWORD n = GetEnvironmentVariableA(key, value, size);
-    if (n >= size) return 0;
-    if (!n) value[0] = '\0';
+    const char* setting = config_get("RPCN", key);
+    if (!setting) setting = "";
+    size_t length = strlen(setting);
+    if (length >= size) return 0;
+    memcpy(value, setting, length + 1);
     return 1;
 }
 
@@ -71,12 +74,12 @@ static int hex_digit(unsigned char c)
 static int read_config(RpcnConfig* cfg)
 {
     char pin[65];
-    if (!env_string("PS3_RPCN_HOST", cfg->host, sizeof(cfg->host)) ||
-        !env_string("PS3_RPCN_PORT", cfg->port, sizeof(cfg->port)) ||
-        !env_string("PS3_RPCN_NPID", cfg->npid, sizeof(cfg->npid)) ||
-        !env_string("PS3_RPCN_PASSWORD", cfg->password, sizeof(cfg->password)) ||
-        !env_string("PS3_RPCN_TOKEN", cfg->token, sizeof(cfg->token)) ||
-        !env_string("PS3_RPCN_CERT_SHA256", pin, sizeof(pin)) ||
+    if (!config_string("Host", cfg->host, sizeof(cfg->host)) ||
+        !config_string("Port", cfg->port, sizeof(cfg->port)) ||
+        !config_string("NpId", cfg->npid, sizeof(cfg->npid)) ||
+        !config_string("Password", cfg->password, sizeof(cfg->password)) ||
+        !config_string("Token", cfg->token, sizeof(cfg->token)) ||
+        !config_string("CertSha256", pin, sizeof(pin)) ||
         !cfg->host[0] || !cfg->npid[0] || !cfg->password[0]) return 0;
 
     if (!cfg->port[0]) memcpy(cfg->port, "31313", sizeof(cfg->port));
@@ -548,7 +551,7 @@ close:
 
 int rpcn_enabled(void)
 {
-    return GetEnvironmentVariableA("PS3_RPCN_HOST", NULL, 0) != 0;
+    return config_get("RPCN", "Host") != NULL;
 }
 
 void rpcn_start(void)

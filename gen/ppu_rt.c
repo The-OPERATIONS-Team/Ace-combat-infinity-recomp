@@ -1,3 +1,4 @@
+#include "config.h"
 #include "ppu_runtime.h"
 #include "spu_runtime.h"
 #include "rsx.h"
@@ -35,7 +36,7 @@ static CRITICAL_SECTION g_lock;
 static __declspec(thread) uint64_t t_gid;
 static uint32_t g_curfn_decl_dummy;
 int ppc_t7job_log(unsigned fn, unsigned long long arg){
-    static int on=-1; if(on<0) on=getenv("PS3_T7JOB")?1:0;
+    static int on=-1; if(on<0) on=config_advanced("PS3_T7JOB")?1:0;
     if(on){ static volatile long n; long k=InterlockedIncrement((volatile long*)&n);
         if(k<=4096||(k%64)==0)
             fprintf(stderr,"[T7JOB] %lu fn=0x%x arg=0x%llx (n=%ld)\n",
@@ -77,7 +78,7 @@ static DWORD WINAPI c8scan_thread(LPVOID p);
 static volatile LONG g_c8_hiwater;
 static volatile LONG g_c8_gate_budget = 30000;
 int ppc_cpylog(unsigned dst, unsigned src, unsigned len, unsigned long long lr){
-    static int on=-1; if(on<0) on=getenv("PS3_CPYLOG")?1:0;
+    static int on=-1; if(on<0) on=config_advanced("PS3_CPYLOG")?1:0;
     if (dst>=0x38000000u && dst<0x39000000u){
         LONG end=(LONG)(dst+len), cur;
         while ((cur=g_c8_hiwater), (uint32_t)cur<(uint32_t)end){
@@ -93,7 +94,7 @@ int ppc_cpylog(unsigned dst, unsigned src, unsigned len, unsigned long long lr){
     }
     {
         static unsigned lo=0, hi=0, lo2=0, hi2=0; static int uon=-1;
-        if(uon<0){ const char* e=getenv("PS3_CPYU0"); int n;
+        if(uon<0){ const char* e=config_advanced("PS3_CPYU0"); int n;
             uon = (e && (n=sscanf(e,"%x:%x,%x:%x",&lo,&hi,&lo2,&hi2))>=2) ? 1 : 0;
             if(uon && n<4){ lo2=0; hi2=0; } }
         if(uon && ((dst<hi && dst+len>lo) || (dst<hi2 && dst+len>lo2))){
@@ -117,7 +118,7 @@ int ppc_cpylog(unsigned dst, unsigned src, unsigned len, unsigned long long lr){
     {
         static long c8s=-1;
         if (c8s<0 && InterlockedCompareExchange(&c8s,0,-1)==-1){
-            if (getenv("PS3_C8SCAN")){
+            if (config_advanced("PS3_C8SCAN")){
                 CreateThread(0,0,c8scan_thread,0,0,0);
                 fprintf(stderr,"[C8SCAN] observer started\n");
             }
@@ -125,7 +126,7 @@ int ppc_cpylog(unsigned dst, unsigned src, unsigned len, unsigned long long lr){
     }
     {
         static int won=-1;
-        if(won<0){ const char* e=getenv("PS3_U0WP"); unsigned lo,hi,tr;
+        if(won<0){ const char* e=config_advanced("PS3_U0WP"); unsigned lo,hi,tr;
             if(e && sscanf(e,"%x:%x:%x",&lo,&hi,&tr)==3){
                 g_u0wp_lo=(lo+0xfffu)&~0xfffu; g_u0wp_hi=hi&~0xfffu; g_u0wp_trig=tr;
                 AddVectoredExceptionHandler(1,u0wp_veh);
@@ -173,7 +174,7 @@ static DWORD WINAPI c8scan_thread(LPVOID p){
     }
 }
 int ppc_t7post_log(unsigned obj, unsigned desc, unsigned long long arg, unsigned long long lr){
-    static int on=-1; if(on<0) on=getenv("PS3_T7JOB")?1:0;
+    static int on=-1; if(on<0) on=config_advanced("PS3_T7JOB")?1:0;
     if(on){
         static unsigned pump_desc; static volatile long n;
         long k=InterlockedIncrement((volatile long*)&n);
@@ -418,7 +419,7 @@ static int ppu_mtrace_sc(MtrcScRow* out, int max){
     return o;
 }
 static void ppu_mtrace_enable(int on){
-    g_scprof = on ? 1 : (getenv("PS3_SCPROF")?1:0);
+    g_scprof = on ? 1 : (config_advanced("PS3_SCPROF")?1:0);
     spu_mtrace_enable(on);
 }
 static void ppu_mtrace_register(void){
@@ -775,7 +776,7 @@ void ppu_trace_hit(uint32_t addr, PPUContext* ctx){
             }
         }
     }
-    { static int bd=-1; if(bd<0) bd=getenv("PS3_BATCHDBG")?1:0;
+    { static int bd=-1; if(bd<0) bd=config_advanced("PS3_BATCHDBG")?1:0;
       if(bd && addr==0x82cdb0u){
         static volatile long bn; long bk=InterlockedIncrement(&bn);
         if(bk>3500 && bk<=3512){
@@ -961,7 +962,7 @@ static DWORD WINAPI hw_arm_main(LPVOID p){
 }
 static void fswatch_check(const char* who, uint32_t buf, uint32_t nb, int fd, PPUContext* ctx){
     static uint32_t lo=0, hi=0; static int init;
-    if(!init){ init=1; const char* e=getenv("PS3_FSWATCH");
+    if(!init){ init=1; const char* e=config_advanced("PS3_FSWATCH");
                if(e){ unsigned a=0,b=0; sscanf(e,"%x:%x",&a,&b); lo=a; hi=b;
                       fprintf(stderr,"[FSWATCH] armed [0x%x,0x%x)\n",lo,hi); } }
     if(hi>lo && buf<hi && buf+nb>lo)
@@ -994,7 +995,7 @@ static DWORD WINAPI watch_main(LPVOID p){
     return 0;
 }
 static void trace_init(void){
-    const char* e=getenv("PS3_TRACE");
+    const char* e=config_advanced("PS3_TRACE");
     if (e){
         int n=0;
         while(*e && n<16){
@@ -1008,7 +1009,7 @@ static void trace_init(void){
         for(int i=0;i<n;i++) fprintf(stderr," 0x%x",g_trace_addr[i]);
         fprintf(stderr,"\n");
     }
-    e=getenv("PS3_STACKS");
+    e=config_advanced("PS3_STACKS");
     if (e){
         static uint32_t sp2[2]; sp2[0]=20000; sp2[1]=5000;
         sscanf(e,"%u:%u",&sp2[0],&sp2[1]);
@@ -1016,7 +1017,7 @@ static void trace_init(void){
         CreateThread(0,0,stacks_main,sp2,0,0);
         fprintf(stderr,"[STACKS] armed delay=%u period=%u\n",sp2[0],sp2[1]);
     }
-    e=getenv("PS3_HWWATCH");
+    e=config_advanced("PS3_HWWATCH");
     if (e){
         if(!strncmp(e,"auto:",5)){
             g_hw_auto=1; g_hw_off=(uint32_t)strtoul(e+5,0,16);
@@ -1028,7 +1029,7 @@ static void trace_init(void){
         }
         CreateThread(0,0,hw_arm_main,0,0,0);
     }
-    e=getenv("PS3_WATCH");
+    e=config_advanced("PS3_WATCH");
     if (e){
         unsigned fn=0,off=0,len=16; sscanf(e,"%x:%x:%x",&fn,&off,&len);
         if(len>64) len=64;
@@ -1037,7 +1038,7 @@ static void trace_init(void){
         CreateThread(0,0,watch_main,0,0,0);
         fprintf(stderr,"[WATCH] armed fn=0x%x off=0x%x len=0x%x\n",fn,off,len);
     }
-    e=getenv("PS3_TRACEDEREF");
+    e=config_advanced("PS3_TRACEDEREF");
     if (e){
         unsigned fn=0,len=0x40; sscanf(e,"%x:%x",&fn,&len);
         if(len>0x100) len=0x100;
@@ -1045,19 +1046,19 @@ static void trace_init(void){
         if(!g_trace_n) g_trace_n=-1;
         fprintf(stderr,"[TD] armed fn=0x%x len=0x%x\n",fn,len);
     }
-    e=getenv("PS3_ARGWATCH");
+    e=config_advanced("PS3_ARGWATCH");
     if (e){
         unsigned lo=0,hi=0; sscanf(e,"%x:%x",&lo,&hi);
         g_argw_lo=lo; g_argw_hi=hi;
         if(!g_trace_n) g_trace_n=-1;
         fprintf(stderr,"[AW] armed [0x%x,0x%x)\n",lo,hi);
     }
-    if (getenv("PS3_TRACESTR")) g_tracestr=1;
-    e=getenv("PS3_TRPEEK");
+    if (config_advanced("PS3_TRACESTR")) g_tracestr=1;
+    e=config_advanced("PS3_TRPEEK");
     if (e) g_trpeek=(int)strtol(e,0,0);
-    e=getenv("PS3_TRACEMAX");
+    e=config_advanced("PS3_TRACEMAX");
     if (e) g_tracemax=strtol(e,0,0);
-    e=getenv("PS3_TRACEALL");
+    e=config_advanced("PS3_TRACEALL");
     if (e){
         unsigned long long tid=0; long cnt=2000; unsigned long dly=8000;
         sscanf(e,"%llu:%ld:%lu",&tid,&cnt,&dly);
@@ -1066,7 +1067,7 @@ static void trace_init(void){
         CreateThread(0,0,traceall_arm,0,0,0);
         fprintf(stderr,"[TR] traceall t%llu count=%ld delay=%lums\n",tid,cnt,dly);
     }
-    e=getenv("PS3_TRACEDUMP");
+    e=config_advanced("PS3_TRACEDUMP");
     if (e){
         while(*e && g_ntrdump<8){
             char* end; uint32_t fn=(uint32_t)strtoul(e,&end,16); if(end==e||*end!=':') break;
@@ -1104,7 +1105,7 @@ static LONG WINAPI watch_veh(EXCEPTION_POINTERS* ep){
 }
 static DWORD WINAPI watch_thread(LPVOID p){
     (void)p;
-    const char* e=getenv("PS3_WATCHWR"); if(!e) return 0;
+    const char* e=config_advanced("PS3_WATCHWR"); if(!e) return 0;
     uint32_t ea=0,ms=1000; sscanf(e,"%i,%u",&ea,&ms);
     if(!ea) return 0;
     g_watch_rearm_ev=CreateEventA(0,FALSE,FALSE,0);
@@ -1169,8 +1170,8 @@ static void tblw_arm(void){
 }
 static DWORD WINAPI tblw_thread(LPVOID p){
     (void)p;
-    const char* e=getenv("PS3_TBLWATCH"); if(!e) return 0;
-    if(getenv("PS3_TBLNOVEH")) return 0;
+    const char* e=config_advanced("PS3_TBLWATCH"); if(!e) return 0;
+    if(config_advanced("PS3_TBLNOVEH")) return 0;
     unsigned a=0,b=0; char opt[8]={0}; sscanf(e,"%x:%x,%7s",&a,&b,opt);
     if(b<=a || b>g_size) return 0;
     a &= ~3u; if(b-a>0x1000) b=a+0x1000;
@@ -1286,7 +1287,7 @@ static LONG WINAPI ro_veh(EXCEPTION_POINTERS* ep){
                     ea,g_ro[r].what,(unsigned long long)t_gid,g_curfn);
             ro_ppu_regs();
             statecap_request("ROGUARD: first write to guarded memory");
-            { const char* e=getenv("PS3_ROGUARD_HOLD"); int ms=e?atoi(e):4000;
+            { const char* e=config_advanced("PS3_ROGUARD_HOLD"); int ms=e?atoi(e):4000;
               if(ms>0) Sleep((DWORD)(ms>60000?60000:ms)); }
         }
         ep->ContextRecord->EFlags |= 0x100;
@@ -1339,7 +1340,7 @@ static void ro_add(uint32_t lo, uint32_t hi, const char* what, int repair){
 }
 static uint64_t ro_be(const uint8_t* p, int n){ uint64_t v=0; for(int i=0;i<n;i++) v=v<<8|p[i]; return v; }
 static void roguard_init(void){
-    const char* e=getenv("PS3_ROGUARD");
+    const char* e=config_advanced("PS3_ROGUARD");
     if(e && e[0]=='0'){ fprintf(stderr,"[ROGUARD] off (PS3_ROGUARD=0)\n"); return; }
     g_ro_t0=GetTickCount();
     FILE* f=fopen("../Work/EBOOT.ELF","rb");
@@ -1370,7 +1371,7 @@ static void roguard_init(void){
 
 static DWORD WINAPI probe_thread(LPVOID p){
     (void)p;
-    const char* e=getenv("PS3_PROBE"); if(!e) return 0;
+    const char* e=config_advanced("PS3_PROBE"); if(!e) return 0;
     uint32_t ms=2000,rep=15; uint32_t ea[32]; int n=0;
     sscanf(e,"%u,%u",&ms,&rep);
     const char* c=strchr(e,':'); if(!c) return 0; c++;
@@ -1387,7 +1388,7 @@ static DWORD WINAPI probe_thread(LPVOID p){
 }
 static DWORD WINAPI scan_thread(LPVOID p){
     (void)p;
-    const char* e=getenv("PS3_SCAN"); if(!e) return 0;
+    const char* e=config_advanced("PS3_SCAN"); if(!e) return 0;
     uint32_t val=0,ms=5000,rep=6; sscanf(e,"%i,%u,%u",&val,&ms,&rep);
     uint8_t b0=(uint8_t)(val>>24),b1=(uint8_t)(val>>16),b2=(uint8_t)(val>>8),b3=(uint8_t)val;
     static uint32_t prev[256]; static int nprev;
@@ -1422,22 +1423,22 @@ void ppu_rt_init(uint8_t* base, uint64_t size){
     spu_rt_set_mainmem(base, size);
     spu_set_resolver(spu_resolve);
     spu_set_intr_hook(spu_intr_route);
-    if (getenv("PS3_DUMP")) CreateThread(0,0,dump_thread,0,0,0);
-    if (getenv("PS3_SCAN")) CreateThread(0,0,scan_thread,0,0,0);
-    if (getenv("PS3_PROBE")) CreateThread(0,0,probe_thread,0,0,0);
-    if (getenv("PS3_WATCHWR")) CreateThread(0,0,watch_thread,0,0,0);
-    if (getenv("PS3_TBLWATCH")) CreateThread(0,0,tblw_thread,0,0,0);
-    if (!getenv("PS3_NOCRIPUMP")) CreateThread(0,0,cri_pump,0,0,0);
-    if (getenv("PS3_POKE")) CreateThread(0,0,poke_thread,0,0,0);
-    if (getenv("PS3_SCANVAL")) CreateThread(0,0,scanval_thread,0,0,0);
-    if (getenv("PS3_KICKEVF")) CreateThread(0,0,kick_thread,0,0,0);
+    if (config_advanced("PS3_DUMP")) CreateThread(0,0,dump_thread,0,0,0);
+    if (config_advanced("PS3_SCAN")) CreateThread(0,0,scan_thread,0,0,0);
+    if (config_advanced("PS3_PROBE")) CreateThread(0,0,probe_thread,0,0,0);
+    if (config_advanced("PS3_WATCHWR")) CreateThread(0,0,watch_thread,0,0,0);
+    if (config_advanced("PS3_TBLWATCH")) CreateThread(0,0,tblw_thread,0,0,0);
+    if (!config_advanced("PS3_NOCRIPUMP")) CreateThread(0,0,cri_pump,0,0,0);
+    if (config_advanced("PS3_POKE")) CreateThread(0,0,poke_thread,0,0,0);
+    if (config_advanced("PS3_SCANVAL")) CreateThread(0,0,scanval_thread,0,0,0);
+    if (config_advanced("PS3_KICKEVF")) CreateThread(0,0,kick_thread,0,0,0);
     ppumon_register(1);
-    if (getenv("PS3_PPUMON"))  CreateThread(0,0,ppu_monitor,0,0,0);
-    if (getenv("PS3_PPUPROF")) CreateThread(0,0,ppu_prof,0,0,0);
-    if (getenv("PS3_SCPROF")){ g_scprof=1; CreateThread(0,0,scprof_dump,0,0,0); }
-    if (getenv("PS3_EVFPROF")){ g_evfprof=1; CreateThread(0,0,evfprof_dump,0,0,0); }
+    if (config_advanced("PS3_PPUMON"))  CreateThread(0,0,ppu_monitor,0,0,0);
+    if (config_advanced("PS3_PPUPROF")) CreateThread(0,0,ppu_prof,0,0,0);
+    if (config_advanced("PS3_SCPROF")){ g_scprof=1; CreateThread(0,0,scprof_dump,0,0,0); }
+    if (config_advanced("PS3_EVFPROF")){ g_evfprof=1; CreateThread(0,0,evfprof_dump,0,0,0); }
     else g_evfprof=0;
-    if (getenv("PS3_CPUPROF")) CreateThread(0,0,cpuprof_dump,0,0,0);
+    if (config_advanced("PS3_CPUPROF")) CreateThread(0,0,cpuprof_dump,0,0,0);
     hprof_init(hprof_label);
     roguard_init();
     t_gid=1; trace_init();
@@ -1474,7 +1475,7 @@ static DWORD WINAPI cri_pump(LPVOID p){
 }
 static DWORD WINAPI dump_thread(LPVOID p){
     (void)p;
-    const char* e=getenv("PS3_DUMP"); if(!e) return 0;
+    const char* e=config_advanced("PS3_DUMP"); if(!e) return 0;
     uint32_t ea=0,sz=0x100,ms=10000,rep=1,ptr=0,off=0; int ind=0;
     if(e[0]=='*'){
         ind=1;
@@ -1506,7 +1507,7 @@ static DWORD WINAPI dump_thread(LPVOID p){
 
 static DWORD WINAPI poke_thread(LPVOID p){
     (void)p;
-    const char* e=getenv("PS3_POKE"); if(!e) return 0;
+    const char* e=config_advanced("PS3_POKE"); if(!e) return 0;
     char buf[256]; strncpy(buf,e,sizeof buf-1); buf[sizeof buf-1]=0;
     uint32_t ms=10000; char* at=strchr(buf,'@'); if(at){ *at=0; ms=(uint32_t)strtoul(at+1,0,0); }
     Sleep(ms);
@@ -1518,7 +1519,7 @@ static DWORD WINAPI poke_thread(LPVOID p){
 }
 int ppu_acipatch(uint32_t* n){
     static int on=-1; static uint32_t want;
-    if(on<0){ const char* e=getenv("PS3_FUEL");
+    if(on<0){ const char* e=config_get("Game", "Fuel");
               want = e ? (uint32_t)strtoul(e,0,0) : 6;
               on = want ? 1 : 0;
               if(on) fprintf(stderr,"[FUEL] ACI patch set armed: sortie tickets = %u (PS3_FUEL=0 disables)\n",want);
@@ -1530,7 +1531,7 @@ int ppu_acipatch(uint32_t* n){
 
 static DWORD WINAPI scanval_thread(LPVOID p){
     (void)p;
-    const char* e=getenv("PS3_SCANVAL"); if(!e) return 0;
+    const char* e=config_advanced("PS3_SCANVAL"); if(!e) return 0;
     uint32_t val=0, vhi=0; uint32_t period=1000;
     { unsigned v=0,v2=0,pm=0;
       if(strchr(e,'-')){ int n=sscanf(e,"%x-%x:%u",&v,&v2,&pm); val=v; vhi=v2; if(n==3&&pm) period=pm; }
@@ -1585,7 +1586,7 @@ static uint32_t guest_alloc(uint32_t size, uint32_t align){
     }
     uint32_t a=g_heap; g_heap+=(size+15)&~15u;
     LeaveCriticalSection(&g_lock);
-    { static int lg=-1; if(lg<0) lg=getenv("PS3_ALLOCLOG")?1:0;
+    { static int lg=-1; if(lg<0) lg=config_advanced("PS3_ALLOCLOG")?1:0;
       if(lg) fprintf(stderr,"[alloc] 0x%x +0x%x = [0x%x,0x%x) fn=sub_%x t%llu\n",
                      a,size,a,a+size,g_curfn,(unsigned long long)t_gid); }
     return a;
@@ -1612,7 +1613,7 @@ static uint32_t mem_alloc(uint32_t size, uint32_t align){
             g_memblk[g_nmemblk].free=1; g_nmemblk++;
         }
         LeaveCriticalSection(&g_lock);
-        { static int z=-1; if(z<0){ const char* e=getenv("PS3_MEMZERO"); z=(e&&e[0]=='0')?0:1; }
+        { static int z=-1; if(z<0){ const char* e=config_advanced("PS3_MEMZERO"); z=(e&&e[0]=='0')?0:1; }
           if(z && (uint64_t)a+size<=g_size) memset(g_base+a,0,size); }
     } else {
         LeaveCriticalSection(&g_lock);
@@ -1624,7 +1625,7 @@ static uint32_t mem_alloc(uint32_t size, uint32_t align){
             LeaveCriticalSection(&g_lock);
         }
     }
-    { static int lg=-1; if(lg<0) lg=getenv("PS3_ALLOCLOG")?1:0;
+    { static int lg=-1; if(lg<0) lg=config_advanced("PS3_ALLOCLOG")?1:0;
       if(lg) fprintf(stderr,"[mem] alloc 0x%x +0x%x %s fn=sub_%x t%llu\n",
                      a,size,best>=0?"reuse":"bump",g_curfn,(unsigned long long)t_gid); }
     return a;
@@ -1651,7 +1652,7 @@ static void mem_free(uint32_t addr){
                 again=1; break;
             }
         }
-        { static int lg=-1; if(lg<0) lg=getenv("PS3_ALLOCLOG")?1:0;
+        { static int lg=-1; if(lg<0) lg=config_advanced("PS3_ALLOCLOG")?1:0;
           if(lg) fprintf(stderr,"[mem] free 0x%x -> [0x%x,0x%x) t%llu\n",
                          addr,g_memblk[i].addr,g_memblk[i].addr+g_memblk[i].size,(unsigned long long)t_gid); }
     } else {
@@ -1666,7 +1667,7 @@ static uint32_t guest_alloc_hi(uint32_t size, uint32_t align){
     uint32_t a=(g_heap_hi-((size+15)&~15u))&~(align-1);
     g_heap_hi=a;
     LeaveCriticalSection(&g_lock);
-    { static int lg=-1; if(lg<0) lg=getenv("PS3_ALLOCLOG")?1:0;
+    { static int lg=-1; if(lg<0) lg=config_advanced("PS3_ALLOCLOG")?1:0;
       if(lg) fprintf(stderr,"[alloc-hi] 0x%x +0x%x = [0x%x,0x%x) fn=sub_%x t%llu\n",
                      a,size,a,a+size,g_curfn,(unsigned long long)t_gid); }
     return a;
@@ -1824,7 +1825,7 @@ static char g_fs_root[512] = "";
 
 static const char* fs_root(void){
     if(g_fs_root[0]) return g_fs_root;
-    const char* e=getenv("PS3_FS_ROOT");
+    const char* e=config_get("Game", "UsrDir");
     if(e&&*e){ snprintf(g_fs_root,sizeof g_fs_root,"%s",e); return g_fs_root; }
     { char dir[MAX_PATH]; DWORD k=GetModuleFileNameA(NULL,dir,MAX_PATH);
       char* s=(k&&k<MAX_PATH)?strrchr(dir,'\\'):NULL;
@@ -2141,7 +2142,7 @@ static const SpuElfBody g_elf_bodies[] = {
 };
 static int spu_elfbody_ok(SpuBodyFn fn, const uint8_t* ls){
     { static int on=-1;
-      if(on<0){ const char* e=getenv("PS3_SPUELF"); on=(e&&e[0]=='0')?0:1; }
+      if(on<0){ const char* e=config_advanced("PS3_SPUELF"); on=(e&&e[0]=='0')?0:1; }
       if(!on) return 1; }
     for (unsigned i = 0; i < sizeof g_elf_bodies / sizeof g_elf_bodies[0]; i++){
         const SpuElfBody* b = &g_elf_bodies[i];
@@ -2240,7 +2241,7 @@ static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls){
                   fprintf(stderr,"[SPU-RES] %lu body#%u entry=0x%x pc=0x%x\n",
                           (unsigned long)GetTickCount(),i,g_spu_bodies[i].entry,pc); } }
             static int fspac=-1;
-            if (fspac<0) fspac=getenv("PS3_FSPAC")?1:0;
+            if (fspac<0) fspac=config_advanced("PS3_FSPAC")?1:0;
             if (g_spu_bodies[i].entry==0x4c00 && fspac){
                 static volatile long njd; long k=InterlockedIncrement(&njd);
                 if (k<=512 || (k%64)==0){
@@ -2266,7 +2267,7 @@ static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls){
             {
                 extern void spu_job_c8cb80(SPUContext*);
                 static int gate=-1;
-                if (gate<0){ const char* e=getenv("PS3_C8GATE"); gate=(e&&*e=='0')?0:1; }
+                if (gate<0){ const char* e=config_advanced("PS3_C8GATE"); gate=(e&&*e=='0')?0:1; }
                 if (gate && is_c8cb80(g_spu_bodies[i].fn)){
                     uint32_t need=0;
                     for (int slot=0; slot<2; slot++){
@@ -2297,12 +2298,12 @@ static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls){
             }
             {
                 extern void spu_job_c8cb80(SPUContext*);
-                static int ci=-1; if(ci<0) ci=getenv("PS3_C8INTERP")?1:0;
+                static int ci=-1; if(ci<0) ci=config_advanced("PS3_C8INTERP")?1:0;
                 if(ci==1 && is_c8cb80(g_spu_bodies[i].fn)) continue;
             }
             {
                 extern void spu_job_c8cb80(SPUContext*);
-                static int ct=-1; if(ct<0){ const char* e=getenv("PS3_C8TAB"); ct=e?atoi(e):0; }
+                static int ct=-1; if(ct<0){ const char* e=config_advanced("PS3_C8TAB"); ct=e?atoi(e):0; }
                 static long ctdone;
                 if (ct==2 && g_spu_bodies[i].fn==spu_job_c8cb80){
                     uint8_t* lp=(uint8_t*)(uintptr_t)ls;
@@ -2392,7 +2393,7 @@ static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls){
             {
                 extern void spu_job_c8cb80(SPUContext*);
                 static int c8on=-1; static unsigned clo=0x38cb0280u, clen=0x2aab00u;
-                if (c8on<0){ const char* e=getenv("PS3_C8LOG");
+                if (c8on<0){ const char* e=config_advanced("PS3_C8LOG");
                     if(e){ c8on=1; unsigned a,b;
                            if(sscanf(e,"%x:%x",&a,&b)==2){ clo=a; clen=b; } }
                     else c8on=0; }
@@ -2535,7 +2536,7 @@ static uint32_t spu_thr_init(uint32_t thrp, uint32_t gid, uint32_t spu_num,
 
 static uint32_t spu_grp_start_real(uint32_t gid);
 static DWORD WINAPI grp_start_delayed(LPVOID p){
-    const char* e=getenv("PS3_SPU_DELAY");
+    const char* e=config_advanced("PS3_SPU_DELAY");
     Sleep(e?(DWORD)strtoul(e,0,0):8000);
     uint32_t gid=(uint32_t)(uintptr_t)p;
     fprintf(stderr,"[SPU] delayed group start 0x%x\n",gid);
@@ -2543,7 +2544,7 @@ static DWORD WINAPI grp_start_delayed(LPVOID p){
     return 0;
 }
 static uint32_t spu_grp_start(uint32_t gid){
-    if (getenv("PS3_SPU_DELAY")){
+    if (config_advanced("PS3_SPU_DELAY")){
         static int delayed_once;
         if (!delayed_once){
             delayed_once=1;
@@ -2672,7 +2673,7 @@ static void lv2_create_failed(const char* what, int cap, PPUContext* ctx){
 
 static DWORD WINAPI kick_thread(LPVOID p){
     (void)p;
-    const char* e=getenv("PS3_KICKEVF"); if(!e) return 0;
+    const char* e=config_advanced("PS3_KICKEVF"); if(!e) return 0;
     uint32_t id=0,bits=1,period=1000,start=20000;
     sscanf(e,"%i:%i:%u:%u",&id,&bits,&period,&start);
     if(!id) return 0;
@@ -2804,7 +2805,7 @@ static int bench_cmp(const void* a, const void* b){
 static void bench_tick(void){
     if(g_bench_state==3) return;
     if(!g_bench_state){
-        const char* e=getenv("PS3_BENCH");
+        const char* e=config_advanced("PS3_BENCH");
         if(!e){ g_bench_state=3; return; }
         g_bench_warm=atoi(e);
         const char* c=strchr(e,':');
@@ -2870,7 +2871,7 @@ static void bench_tick(void){
             n,mean/1000.0,p50,p95,p99,rend,mean/1000.0-rend);
     free(s);
     g_bench_state=3;
-    { static int keep=-1; if(keep<0) keep=getenv("PS3_BENCH_KEEPRUNNING")?1:0;
+    { static int keep=-1; if(keep<0) keep=config_advanced("PS3_BENCH_KEEPRUNNING")?1:0;
       if(!keep){ fflush(NULL); ExitProcess(0); } }
 }
 static HANDLE gcm_vblank_thread;
@@ -2890,30 +2891,30 @@ static void gcm_call_guest(uint32_t opd, uint64_t arg){
 static DWORD WINAPI gcm_vblank_main(LPVOID p){
     (void)p;
     g_fifo_htid = GetCurrentThreadId();
-    { const char* e = getenv("PS3_FIFO_PRIO");
+    { const char* e = config_advanced("PS3_FIFO_PRIO");
       int pr = e ? atoi(e) : THREAD_PRIORITY_ABOVE_NORMAL;
       if(pr) SetThreadPriority(GetCurrentThread(), pr); }
     DWORD tick_ms = 1;
-    { const char* e = getenv("PS3_GCM_TICK"); if(e){ int v=atoi(e); if(v>0&&v<=16) tick_ms=(DWORD)v; } }
+    { const char* e = config_advanced("PS3_GCM_TICK"); if(e){ int v=atoi(e); if(v>0&&v<=16) tick_ms=(DWORD)v; } }
     LARGE_INTEGER qpf; QueryPerformanceFrequency(&qpf);
     long long vb_period = qpf.QuadPart / 60;
-    { const char* e = getenv("PS3_VBLANK_MS");
+    { const char* e = config_advanced("PS3_VBLANK_MS");
       if(e){ int v=atoi(e); if(v>=4&&v<=33) vb_period = qpf.QuadPart*v/1000; } }
     long long last_vb_q; { LARGE_INTEGER q0; QueryPerformanceCounter(&q0); last_vb_q=q0.QuadPart; }
     int hot = 0;
     int hot_win = 512;
-    { const char* e = getenv("PS3_GCM_HOT"); if(e){ int v=atoi(e); if(v>=0&&v<=100000) hot_win=v; } }
+    { const char* e = config_advanced("PS3_GCM_HOT"); if(e){ int v=atoi(e); if(v>=0&&v<=100000) hot_win=v; } }
     uint32_t tick_us = 500, vb_spin_us = 700;
-    { const char* e = getenv("PS3_GCM_TICK_US"); if(e){ int v=atoi(e); if(v>=50&&v<=16000) tick_us=(uint32_t)v; }
-      e = getenv("PS3_GCM_VBSPIN_US"); if(e){ int v=atoi(e); if(v>=0&&v<=4000) vb_spin_us=(uint32_t)v; } }
-    HANDLE wait_tmr = getenv("PS3_GCM_TICK") ? NULL
+    { const char* e = config_advanced("PS3_GCM_TICK_US"); if(e){ int v=atoi(e); if(v>=50&&v<=16000) tick_us=(uint32_t)v; }
+      e = config_advanced("PS3_GCM_VBSPIN_US"); if(e){ int v=atoi(e); if(v>=0&&v<=4000) vb_spin_us=(uint32_t)v; } }
+    HANDLE wait_tmr = config_advanced("PS3_GCM_TICK") ? NULL
         : CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                  TIMER_ALL_ACCESS);
     HANDLE wait_evt = CreateEventW(NULL, FALSE, FALSE, NULL);
     spu_fifo_watch_event(wait_evt);
     int acq_spin = 256, stall_hot = 8;
-    { const char* e = getenv("PS3_GCM_ACQSPIN"); if(e){ int v=atoi(e); if(v>=0&&v<=1000000) acq_spin=v; }
-      e = getenv("PS3_GCM_STALLHOT"); if(e){ int v=atoi(e); if(v>=0&&v<=100000) stall_hot=v; } }
+    { const char* e = config_advanced("PS3_GCM_ACQSPIN"); if(e){ int v=atoi(e); if(v>=0&&v<=1000000) acq_spin=v; }
+      e = config_advanced("PS3_GCM_STALLHOT"); if(e){ int v=atoi(e); if(v>=0&&v<=100000) stall_hot=v; } }
     uint32_t park_ea = 0, park_val = 0; int park_acq = 0;
     enum { FW_GAME, FW_ACQ, FW_JTS };
     int fw_kind = FW_GAME;
@@ -2947,7 +2948,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
             uint32_t put=PPU_LW(g_base,gcm_ctrl_ea+0);
             uint32_t get=PPU_LW(g_base,gcm_ctrl_ea+4);
             static int gcm_log=-1;
-            if(gcm_log<0) gcm_log=getenv("PS3_GCM_LOG")?1:0;
+            if(gcm_log<0) gcm_log=config_advanced("PS3_GCM_LOG")?1:0;
             if(gcm_log && put!=get){
                 static uint32_t lastput; if(put!=lastput){ lastput=put;
                     fprintf(stderr,"[GCM-TICK] %lu put=0x%x get=0x%x\n",(unsigned long)GetTickCount(),put,get); }
@@ -2999,7 +3000,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
                     o+=4;
                     uint32_t cnt=(w>>18)&0x7ff, mth=w&0x3fffc, ni=(w>>30)&1;
                     static int gcm_stats=-1;
-                    if(gcm_stats<0) gcm_stats=getenv("PS3_GCM_STATS")?1:0;
+                    if(gcm_stats<0) gcm_stats=config_advanced("PS3_GCM_STATS")?1:0;
                     if(gcm_stats){
                         static uint32_t sm[256]; static uint32_t sc[256]; static int sn; static DWORD slast;
                         int si=-1; for(int j2=0;j2<sn;j2++) if(sm[j2]==mth){ si=j2; break; }
@@ -3066,10 +3067,10 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
                                 fprintf(stderr,"[GCM] %lu user-interrupt cause=0x%x handler=0x%x\n",
                                         (unsigned long)GetTickCount(),arg,gcm_user_handler_opd);
                             { static int nocb=-1;
-                              if(nocb<0) nocb=getenv("PS3_GCM_NOUSERCB")?1:0;
+                              if(nocb<0) nocb=config_advanced("PS3_GCM_NOUSERCB")?1:0;
                               if(!nocb) gcm_call_guest(gcm_user_handler_opd,arg); }
                             { static int forceblit=-1;
-                              if(forceblit<0) forceblit=getenv("PS3_GCM_BLITDONE")?1:0;
+                              if(forceblit<0) forceblit=config_advanced("PS3_GCM_BLITDONE")?1:0;
                               if(forceblit && (uint64_t)arg+4808+48<=g_size && arg)
                                 PPU_STW(g_base,arg+4808+44,1); }
                         }
@@ -3126,7 +3127,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
             gcm_call_guest(gcm_flip_handler_opd,1);
             hot = hot_win;
             { static long lim=-1;
-              if(lim<0){ const char* e=getenv("PS3_EXIT_AFTER_FLIPS"); lim=e?atol(e):0; }
+              if(lim<0){ const char* e=config_advanced("PS3_EXIT_AFTER_FLIPS"); lim=e?atol(e):0; }
               if(lim>0 && g_flipno>=lim){
                   fprintf(stderr,"[GCM] PS3_EXIT_AFTER_FLIPS: exit at flip %ld\n",g_flipno);
                   fflush(NULL); ExitProcess(0); } }
@@ -3327,8 +3328,8 @@ static DWORD WINAPI audio_pump(LPVOID p){
     g_audio_htid=GetCurrentThreadId();
     SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_TIME_CRITICAL);
     float master=1.0f;
-    { const char* e=getenv("PS3_AUDIO_VOL"); if(e){ master=(float)atof(e); if(master<0) master=0; } }
-    { const char* e=getenv("PS3_AUDIO_WAV");
+    { const char* e=config_get("Audio", "Volume"); if(e){ master=(float)atof(e); if(master<0) master=0; } }
+    { const char* e=config_advanced("PS3_AUDIO_WAV");
       if(e&&*e){ g_aud_wav=fopen(e,"wb");
           if(g_aud_wav){ aud_wav_header(g_aud_wav,0); fprintf(stderr,"[AUDIO] writing the mix to %s\n",e); } } }
     LARGE_INTEGER f,t0; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
@@ -3338,7 +3339,7 @@ static DWORD WINAPI audio_pump(LPVOID p){
     double qavg=target; float ratio=1.0f; int pushing=0;
     uint64_t n_out=0, n_under=0, n_drop=0; float peak_win=0.0f; DWORD last_log=GetTickCount();
     int hold_ms=120;
-    { const char* e=getenv("PS3_AUDIO_HOLD_MS"); if(e){ hold_ms=atoi(e); if(hold_ms<0) hold_ms=0; if(hold_ms>1000) hold_ms=1000; } }
+    { const char* e=config_advanced("PS3_AUDIO_HOLD_MS"); if(e){ hold_ms=atoi(e); if(hold_ms<0) hold_ms=0; if(hold_ms>1000) hold_ms=1000; } }
     const int debt_max = hold_ms*48/CELL_AUDIO_BLOCK_SAMPLES + 8;
     int debt=0; LONGLONG held_since=0;
     uint64_t n_hold=0, n_giveup=0, n_lost=0, n_cut=0; double held_ms_sum=0, held_ms_max=0;
@@ -3460,7 +3461,7 @@ static void pad_stick(int sx, int sy, int dz, float sens, float curve,
     if(*oy<0)*oy=0; if(*oy>255)*oy=255;
 }
 static float pad_envf(const char* n, float d){
-    const char* v=getenv(n); if(!v||!*v) return d;
+    const char* v=config_advanced(n); if(!v||!*v) return d;
     float f=(float)atof(v); return f>0.0f?f:d;
 }
 static uint32_t g_pad_setting[7];
@@ -3810,7 +3811,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
                 uint16_t w[24]; uint8_t trig[2];
                 pad_host_read(w,trig);
                 static int auto_pad=-1, auto_tf=0;
-                if(auto_pad<0){ const char* av=getenv("PS3_PAD_AUTO"); auto_pad=0;
+                if(auto_pad<0){ const char* av=config_advanced("PS3_PAD_AUTO"); auto_pad=0;
                     if(av){
                         if(!_stricmp(av,"testflight")||!_stricmp(av,"test flight")||
                            !_stricmp(av,"test_flight")||!_stricmp(av,"test-flight")||
@@ -3826,14 +3827,14 @@ static int misc_hle(const char* name, PPUContext* ctx){
                     if(auto_pad==1 && ms%3000>=100 && ms%3000<200){}
                 }
                 { static int hold=-1; static unsigned hd1,hd2;
-                  if(hold<0){ const char* hv=getenv("PS3_PAD_HOLD");
+                  if(hold<0){ const char* hv=config_advanced("PS3_PAD_HOLD");
                       hold = hv?1:0;
                       if(hv) sscanf(hv,"%x:%x",&hd1,&hd2); }
                   if(hold){ w[2]|=(uint16_t)hd1; w[3]|=(uint16_t)hd2; } }
                 { static const char* pp=NULL; static int pp_init=0;
                   static struct { uint16_t d1,d2; uint8_t st,lx,ly,minp; uint32_t ms; } q[512];
                   static int qn=0,qi=0,step_p=0; static uint64_t poll_ms=0, step_t0=0;
-                  if(!pp_init){ pp_init=1; const char* v=getenv("PS3_PAD_PIPE");
+                  if(!pp_init){ pp_init=1; const char* v=config_advanced("PS3_PAD_PIPE");
                       if(v) pp = (v[0]=='1'&&!v[1]) ? "pad_pipe.txt" : v;
                       if(auto_tf){
                         static const struct { uint16_t d1,d2; uint32_t gap; } tf[]={
@@ -3849,10 +3850,10 @@ static int misc_hle(const char* name, PPUContext* ctx){
                           {0,0x40,23000},
                         };
                         unsigned skiplast=0;
-                        { const char* sl=getenv("PS3_PAD_SKIPLAST");
+                        { const char* sl=config_advanced("PS3_PAD_SKIPLAST");
                           if(sl) skiplast=(unsigned)atoi(sl); }
                         unsigned slack=0;
-                        { const char* sk=getenv("PS3_PAD_SLACK");
+                        { const char* sk=config_advanced("PS3_PAD_SLACK");
                           if(sk) slack=(unsigned)atoi(sk); }
                         unsigned tftotal=0;
                         for(unsigned i=0;i<sizeof tf/sizeof tf[0];i++)
@@ -3919,7 +3920,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
                     else { qi++; step_t0=0; if(qi==qn){ qi=qn=0; fprintf(stderr,"[PAD] pipe: queue done\n"); } }
                   }
                   static int tf_hold=-1;
-                  if(tf_hold<0) tf_hold=getenv("PS3_PAD_SKIPLAST")?1:0;
+                  if(tf_hold<0) tf_hold=config_advanced("PS3_PAD_SKIPLAST")?1:0;
                   if(auto_tf && !tf_hold && qn==0 && g_flipno){
                     q[qn].d1=0; q[qn].d2=0; q[qn].st=0;
                     q[qn].lx=q[qn].ly=0; q[qn].ms=220000; q[qn].minp=2; qn++;
@@ -4591,7 +4592,7 @@ static int spu_intr_route(SpuThread* st, uint32_t intr, uint32_t data1){
     if (code==128 || code==192){
         uint32_t bit = data0 & 63;
         { static uint32_t dbg=0xffffffffu;
-          if(dbg==0xffffffffu){ const char* e=getenv("PS3_EVFID");
+          if(dbg==0xffffffffu){ const char* e=config_advanced("PS3_EVFID");
                                 dbg=e?(uint32_t)strtoul(e,0,16):0; }
           if(dbg && data1==dbg)
               fprintf(stderr,"[EVF-SPU] %lu set id=0x%x bit=%u spu=%p pc=0x%x\n",
@@ -4713,7 +4714,7 @@ static void ppu_hle_body(uint32_t nid, const char* lib, const char* name, PPUCon
     g_curhle = name;
 
     {
-        static int mon=-1; if(mon<0) mon=getenv("PS3_HLEMON")?1:0;
+        static int mon=-1; if(mon<0) mon=config_advanced("PS3_HLEMON")?1:0;
         if(mon){
             enum{MCAP=512}; static const char* mn[MCAP]; static uint32_t mc[MCAP]; static int mcnt=0;
             int i=0; for(;i<mcnt;i++) if(mn[i]==name) break;
@@ -4802,7 +4803,7 @@ static void ppu_hle_body(uint32_t nid, const char* lib, const char* name, PPUCon
         if((uint64_t)buf+nb<=g_size){
             fswatch_check("cellFsRead",buf,nb,fd,ctx);
             int64_t off = -1;
-            static int fspac=-1; if(fspac<0) fspac=getenv("PS3_FSPAC")?1:0;
+            static int fspac=-1; if(fspac<0) fspac=config_advanced("PS3_FSPAC")?1:0;
             if(fspac && g_fsfd[fd].is_pac) off=_ftelli64(g_fsfd[fd].fp);
             int64_t mtoff = g_mtrc_on ? (off>=0?off:_ftelli64(g_fsfd[fd].fp)) : 0;
             size_t r=fread(g_base+buf,1,nb,g_fsfd[fd].fp);
@@ -4839,7 +4840,7 @@ static void ppu_hle_body(uint32_t nid, const char* lib, const char* name, PPUCon
         int fd=(int)(int32_t)R(3); int64_t off=(int64_t)R(4); int wh=(int)(int32_t)R(5); uint32_t pp=(uint32_t)R(6);
         if(fd<0||fd>=256||!g_fsfd[fd].used){ R(3)=CELL_FS_EBADF; return; }
         int o = wh==1?SEEK_CUR : wh==2?SEEK_END : SEEK_SET;
-        { static int fspac=-1; if(fspac<0) fspac=getenv("PS3_FSPAC")?1:0;
+        { static int fspac=-1; if(fspac<0) fspac=config_advanced("PS3_FSPAC")?1:0;
           if(fspac && g_fsfd[fd].is_pac){
               static volatile long np; long k=InterlockedIncrement(&np);
               if(k<=8192||(k%256)==0)
@@ -5018,7 +5019,7 @@ static void ppu_syscall_body(PPUContext* ctx, uint8_t* base){
         else if(us >= 300000){ Sleep((DWORD)(us/1000)); ctx->r[3]=0; return; }
         LARGE_INTEGER f,s0,c1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&s0);
         uint64_t target = (uint64_t)s0.QuadPart + us * (uint64_t)f.QuadPart / 1000000ull;
-        static int uspin=-1; if(uspin<0) uspin=getenv("PS3_USLEEP_SPIN")?1:0;
+        static int uspin=-1; if(uspin<0) uspin=config_advanced("PS3_USLEEP_SPIN")?1:0;
         if(!uspin && us>=50){
             static __declspec(thread) HANDLE ht; static volatile long hr_fail;
             if(!ht && !hr_fail){
@@ -5124,7 +5125,7 @@ static void ppu_syscall_body(PPUContext* ctx, uint8_t* base){
         if(!f){ if(R(6)) PPU_STD(base,(uint32_t)R(6),0); ctx->r[3]=LV2_ESRCH; return; }
         { static volatile long lg; long k=InterlockedIncrement((volatile long*)&lg);
           static uint32_t dbgid=0xffffffffu;
-          if(dbgid==0xffffffffu){ const char* e=getenv("PS3_EVFID"); dbgid=e?(uint32_t)strtoul(e,0,16):0; }
+          if(dbgid==0xffffffffu){ const char* e=config_advanced("PS3_EVFID"); dbgid=e?(uint32_t)strtoul(e,0,16):0; }
           if(dbgid && (uint32_t)R(3)==dbgid)
               fprintf(stderr,"[EVF] %lu %s id=0x%x bits=0x%llx mode=0x%x cur=0x%llx lr=0x%llx fn=sub_%x t%llu (n=%ld)\n",
                   (unsigned long)GetTickCount(),n==86?"try":"wait",(uint32_t)R(3),(unsigned long long)bits,mode,
@@ -5175,7 +5176,7 @@ static void ppu_syscall_body(PPUContext* ctx, uint8_t* base){
                    WakeAllConditionVariable(&f->cv); LeaveCriticalSection(&f->cs);}
         { static volatile long n; long k=InterlockedIncrement((volatile long*)&n);
           static uint32_t dbgid=0xffffffffu;
-          if(dbgid==0xffffffffu){ const char* e=getenv("PS3_EVFID"); dbgid=e?(uint32_t)strtoul(e,0,16):0; }
+          if(dbgid==0xffffffffu){ const char* e=config_advanced("PS3_EVFID"); dbgid=e?(uint32_t)strtoul(e,0,16):0; }
           if(dbgid && (uint32_t)R(3)==dbgid)
               fprintf(stderr,"[EVF] %lu set id=0x%x bits=0x%llx lr=0x%llx fn=sub_%x t%llu (n=%ld)\n",
                       (unsigned long)GetTickCount(),(uint32_t)R(3),(unsigned long long)R(4),
@@ -5389,7 +5390,7 @@ static void ctxreg_main(PPUContext* ctx){
 void ppu_syscall(PPUContext* ctx, uint8_t* base){
     ctxreg_main(ctx);
     int sc_prev = g_cursc;
-    if(g_scprof<0) g_scprof=getenv("PS3_SCPROF")?1:0;
+    if(g_scprof<0) g_scprof=config_advanced("PS3_SCPROF")?1:0;
     if(!g_scprof){ ppu_syscall_body(ctx,base); g_cursc=sc_prev; return; }
     uint32_t n=(uint32_t)ctx->r[11]; if(n>=SCP_NSC) n=SCP_NSC-1;
     LARGE_INTEGER a,b; QueryPerformanceCounter(&a);
@@ -5405,7 +5406,7 @@ void ppu_syscall(PPUContext* ctx, uint8_t* base){
 void ppu_hle(uint32_t nid, const char* lib, const char* name, PPUContext* ctx, uint8_t* base){
     ctxreg_main(ctx);
     const char* hle_prev = g_curhle;
-    if(g_scprof<0) g_scprof=getenv("PS3_SCPROF")?1:0;
+    if(g_scprof<0) g_scprof=config_advanced("PS3_SCPROF")?1:0;
     if(!g_scprof){ ppu_hle_body(nid,lib,name,ctx,base); g_curhle=hle_prev; return; }
     LARGE_INTEGER a,b; QueryPerformanceCounter(&a);
     ppu_hle_body(nid,lib,name,ctx,base);

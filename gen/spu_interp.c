@@ -1,3 +1,4 @@
+#include "config.h"
 #include "spu_runtime.h"
 #include <stdio.h>
 #include <math.h>
@@ -58,7 +59,7 @@ void spu_interp(SPUContext* c){
         {
             static uint32_t tlo, thi; static long tmax; static int ton=-1;
             static FILE* tf; static long tn; static SPUContext* tctx;
-            if (ton<0){ const char* e=getenv("PS3_SPUTRACE");
+            if (ton<0){ const char* e=config_advanced("PS3_SPUTRACE");
                 ton = (e && sscanf(e,"%x:%x:%ld",&tlo,&thi,&tmax)==3) ? 1 : 0; }
             if (ton==1 && pc>=tlo && pc<thi && tn<tmax &&
                 ib32(ls+0x4c00)==0x4350ae02u){

@@ -1,3 +1,4 @@
+#include "config.h"
 #include "vk_draw.h"
 #include <vulkan/vulkan.h>
 #include "vk_present.h"
@@ -33,7 +34,7 @@ static int g_dpfpstruct;
 static uint32_t g_dpvhi, g_dpihi, g_dpuhi, g_dpthi;
 static int g_dprof=-1;
 static int dprof_on(void){
-    if(g_dprof<0) g_dprof=(getenv("PS3_RSX_DRAWPROF")||getenv("PS3_BENCH"))?1:0;
+    if(g_dprof<0) g_dprof=(config_advanced("PS3_RSX_DRAWPROF")||config_advanced("PS3_BENCH"))?1:0;
     return g_dprof;
 }
 static uint64_t dp_now(void){
@@ -47,6 +48,11 @@ static uint32_t  g_local_ea, g_local_size;
 static uint64_t  g_mem_size;
 static uint32_t (*g_ioff2ea)(uint32_t);
 int g_shot_req;
+static int g_default_shot_interval;
+
+void rsxd_set_default_shot_interval(int interval){
+    g_default_shot_interval=interval;
+}
 
 static VkDevice g_dev; static VkPhysicalDevice g_phys; static VkQueue g_q;
 static VkCommandPool g_pool; static VkCommandBuffer g_cmd;
@@ -67,8 +73,8 @@ static int g_tstage_slot=-1; static uint64_t g_tstage_seq;
 static VkQueryPool g_qpool;
 static int g_up=0;
 static int rsxd_diag_on(const char* on, const char* off){
-    if(getenv(off)) return 0;
-    return (getenv(on) || getenv("PS3_RSX_DIAG")) ? 1 : 0;
+    if(config_advanced(off)) return 0;
+    return (config_advanced(on) || config_advanced("PS3_RSX_DIAG")) ? 1 : 0;
 }
 static int g_in_rp=0;
 static VkRenderPass g_rp;
@@ -227,7 +233,7 @@ static void write_bmp(const char* path, const void* bgra, uint32_t w, uint32_t h
 }
 static float zbias_scale(void){
     static float s=-1.0f;
-    if(s<0.0f){ const char* e=getenv("PS3_RSX_ZBIAS"); s=e?(float)atof(e):1.0f; }
+    if(s<0.0f){ const char* e=config_advanced("PS3_RSX_ZBIAS"); s=e?(float)atof(e):1.0f; }
     return s;
 }
 static uint32_t rd32(uint32_t ea){
@@ -436,7 +442,7 @@ static int draw_up(void){
         .addressModeW=VK_SAMPLER_ADDRESS_MODE_REPEAT,
         .maxLod=VK_LOD_CLAMP_NONE};
     if(vkCreateSampler(g_dev,&sci,NULL,&g_sampler)) return 0;
-    if(!getenv("PS3_RSX_VTEXLINEAR")){
+    if(!config_advanced("PS3_RSX_VTEXLINEAR")){
         VkSamplerCreateInfo vsci={.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter=VK_FILTER_NEAREST,.minFilter=VK_FILTER_NEAREST,
             .mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -464,7 +470,7 @@ static int draw_up(void){
     }
     g_texscratch=malloc((size_t)4096*4096*4);
     if(!g_texscratch) return 0;
-    if(getenv("PS3_RSX_PIXTRACE")){
+    if(config_advanced("PS3_RSX_PIXTRACE")){
         if(!make_buf(PTBUF_CAP,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                      &g_ptbuf,&g_ptmem,&g_ptptr)) return 0;
         memset(g_ptptr,0,PTBUF_CAP);
@@ -564,7 +570,7 @@ static int g_nq;
 static struct { uint32_t ea, zea, nf, nv, zmask, zfunc, serial; } g_qinfo[NQUERY];
 static int qprobe_on(void){
     static int on=-1;
-    if(on<0) on=getenv("PS3_RSX_QPROBE")?1:0;
+    if(on<0) on=config_advanced("PS3_RSX_QPROBE")?1:0;
     return on&&g_qpool;
 }
 static void qprobe_flush(void){
@@ -816,7 +822,7 @@ static void rp_begin(Surf* s){
                 .renderArea={{0,0},{s->w,s->h}}};
             vkCmdBeginRenderPass(g_cmd,&rbi,VK_SUBPASS_CONTENTS_INLINE);
             static int dbgclr=-1;
-            if(dbgclr<0) dbgclr=getenv("PS3_RSXDBGCLR")?1:0;
+            if(dbgclr<0) dbgclr=config_advanced("PS3_RSXDBGCLR")?1:0;
             VkClearAttachment ca[2]={
                 {.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.colorAttachment=0,
                  .clearValue={.color={.float32={dbgclr?1.0f:0,0,dbgclr?1.0f:0,1}}}},
@@ -835,7 +841,7 @@ static void rp_begin(Surf* s){
 }
 
 static Surf* current_rt(void){
-    { static int mrtdbg=-1; if(mrtdbg<0) mrtdbg=getenv("PS3_RSX_MRTDBG")?1:0;
+    { static int mrtdbg=-1; if(mrtdbg<0) mrtdbg=config_advanced("PS3_RSX_MRTDBG")?1:0;
       if(mrtdbg){ static uint32_t last_ct=0xffffffffu;
         if(g_rsx.color_target!=last_ct){ last_ct=g_rsx.color_target;
             fprintf(stderr,"[MRT] target=0x%x A=0x%x/%u B=0x%x/%u C=0x%x/%u D=0x%x/%u fmt=0x%x\n",
@@ -1149,7 +1155,7 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, int isf,
 
     static uint32_t vs_spv[262144], fs_spv[262144];
     { static int dumpn=-1;
-      if(dumpn<0){ const char* e=getenv("PS3_RSX_DUMPVS"); dumpn=e?atoi(e):0; }
+      if(dumpn<0){ const char* e=config_advanced("PS3_RSX_DUMPVS"); dumpn=e?atoi(e):0; }
       if(dumpn>0){ dumpn--;
           char pth[64]; static int dk;
           snprintf(pth,sizeof pth,"out/vp_%d.bin",dk);
@@ -1178,16 +1184,16 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, int isf,
     int nvs=vp_translate(&vp,vs_spv,262144,&used,&outs,&vtexu);
     if(!nvs){ static int wn; if(wn++<16) fprintf(stderr,"[RSXD] vp_translate failed\n"); return VK_NULL_HANDLE; }
     { static int flatfs=-1, passvs=-1;
-      if(flatfs<0){ flatfs=getenv("PS3_RSX_FLATFS")?1:0;
-                    passvs=getenv("PS3_RSX_PASSVS")?1:0; }
+      if(flatfs<0){ flatfs=config_advanced("PS3_RSX_FLATFS")?1:0;
+                    passvs=config_advanced("PS3_RSX_PASSVS")?1:0; }
       if(flatfs){ int n2=dbg_flat_fs(fs_spv,262144); if(n2) nfs=n2; }
       static int uvfs=-1, texfs=-1;
-      if(uvfs<0){ uvfs=getenv("PS3_RSX_UVFS")?1:0; texfs=getenv("PS3_RSX_TEXFS")?1:0; }
+      if(uvfs<0){ uvfs=config_advanced("PS3_RSX_UVFS")?1:0; texfs=config_advanced("PS3_RSX_TEXFS")?1:0; }
       if(uvfs){ int n2=dbg_uv_fs(fs_spv,262144); if(n2) nfs=n2; }
       if(texfs){ int n2=dbg_tex_fs(fs_spv,262144); if(n2){ nfs=n2; meta.tex_used|=1; } }
       if(passvs){ int n2=dbg_passthru_vs(vs_spv,262144); if(n2){ nvs=n2; used=1; } }
       static const char* fsfile=(const char*)-1;
-      if(fsfile==(const char*)-1) fsfile=getenv("PS3_RSX_FSFILE");
+      if(fsfile==(const char*)-1) fsfile=config_advanced("PS3_RSX_FSFILE");
       if(fsfile){ FILE* ff=fopen(fsfile,"rb");
           if(ff){ size_t n3=fread(fs_spv,4,262144,ff); fclose(ff);
                   nfs=(int)n3; meta.tex_used|=1; } } }
@@ -1220,9 +1226,9 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, int isf,
     VkPipelineViewportStateCreateInfo vpst={.sType=VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
         .viewportCount=1,.scissorCount=1};
     static int nodepth=-1, noblend=-1, nocull=-1;
-    if(nodepth<0){ nodepth=getenv("PS3_RSX_NODEPTH")?1:0;
-                   noblend=getenv("PS3_RSX_NOBLEND")?1:0;
-                   nocull=getenv("PS3_RSX_NOCULL")?1:0; }
+    if(nodepth<0){ nodepth=config_advanced("PS3_RSX_NODEPTH")?1:0;
+                   noblend=config_advanced("PS3_RSX_NOBLEND")?1:0;
+                   nocull=config_advanced("PS3_RSX_NOCULL")?1:0; }
     VkPipelineRasterizationStateCreateInfo rs={.sType=VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
         .polygonMode=VK_POLYGON_MODE_FILL,
         .cullMode=(g_rsx.cull_enable&&!nocull)?((g_rsx.cull_face==0x405)?VK_CULL_MODE_BACK_BIT:
@@ -1341,9 +1347,9 @@ static VkSampler sampler_get(uint32_t unit, uint32_t nmip, int shadow){
     if(shadow||!(ctl0>>31)){ lod_min=0.0f; lod_max=(float)(nmip-1); }
     if(lod_max>(float)(nmip-1)) lod_max=(float)(nmip-1);
     if(lod_min>lod_max) lod_min=lod_max;
-    { static int ml0=-1; if(ml0<0) ml0=getenv("PS3_RSX_MAXLOD0")?1:0;
+    { static int ml0=-1; if(ml0<0) ml0=config_advanced("PS3_RSX_MAXLOD0")?1:0;
       if(ml0){ lod_min=0.0f; lod_max=0.0f; } }
-    { static int mln=-2; if(mln==-2){ const char* e=getenv("PS3_RSX_MINLOD");
+    { static int mln=-2; if(mln==-2){ const char* e=config_advanced("PS3_RSX_MINLOD");
         mln=e?atoi(e):-1; }
       if(mln>=0&&!shadow&&nmip>1){ lod_min=(float)mln;
           if(lod_min>lod_max) lod_min=lod_max; } }
@@ -1487,7 +1493,7 @@ static void tex_retire(void){
                 (unsigned long long)g_frame); } }
     static uint64_t cap;
     if(!cap){
-        const char* e=getenv("PS3_RSX_TEXMB");
+        const char* e=config_advanced("PS3_RSX_TEXMB");
         if(e&&atoi(e)>0) cap=(uint64_t)atoi(e)<<20;
         else{
             VkPhysicalDeviceMemoryProperties mp;
@@ -1637,7 +1643,7 @@ static Tex* tex_get(uint32_t unit){
                     for(uint32_t i2=0;i2<lw*lh;i2++){ uint32_t px=g_texscratch[i2];
                         l0sum+=(px&0xff)+((px>>8)&0xff)+((px>>16)&0xff); }
                     static int tdump=-1; static long tdn;
-                    if(tdump<0) tdump=getenv("PS3_RSX_TEXDUMP")?1:0;
+                    if(tdump<0) tdump=config_advanced("PS3_RSX_TEXDUMP")?1:0;
                     if(tdump&&tdn<128){ tdn++;
                         char pth[80];
                         snprintf(pth,sizeof pth,"out/tex_%x_%ux%u.bmp",ea,lw,lh);
@@ -1650,7 +1656,7 @@ static Tex* tex_get(uint32_t unit){
                             fwrite(g_base+ea,1,tot,rf); fclose(rf); } }
                 }
                 { static int tdm=-2; static long tdmn;
-                  if(tdm==-2){ const char* e=getenv("PS3_RSX_TEXDUMPMIPS");
+                  if(tdm==-2){ const char* e=config_advanced("PS3_RSX_TEXDUMPMIPS");
                                tdm=e?atoi(e):0; if(e&&!tdm) tdm=1; }
                   if(tdm>0&&!face&&!z&&w>=(uint32_t)tdm&&tdmn<512){ tdmn++;
                     char pth[80];
@@ -1730,7 +1736,7 @@ typedef struct {
 static VTex g_vtex[NVTEX];
 
 static VkImageView vtex_get(uint32_t unit){
-    { static int vw=-1; if(vw<0) vw=getenv("PS3_RSX_VTEXWHITE")?1:0;
+    { static int vw=-1; if(vw<0) vw=config_advanced("PS3_RSX_VTEXWHITE")?1:0;
       if(vw) return 0; }
     RsxTexture* t=&g_rsx.vtex[unit&3];
     uint32_t fmtw=t->format;
@@ -2153,7 +2159,7 @@ void rsxd_end(void){
     if(!rt) return;
     if(g_rsx.depth_mask) rt->zfloat=(g_rsx.control0>>12)&1;
     static uint64_t bypass_frame=~0ull; static uint32_t bypass_rt;
-    { static int dof=-1; if(dof<0) dof=getenv("PS3_RSX_DOF")?1:0;
+    { static int dof=-1; if(dof<0) dof=config_advanced("PS3_RSX_DOF")?1:0;
       if(!dof&&prim==8&&rt->ea==0x22870000){
           uint32_t l0=(g_rsx.tex[0].format&3)?((g_rsx.tex[0].format&3)-1):0;
           uint32_t tea0=resolve(g_rsx.tex[0].offset,l0);
@@ -2168,7 +2174,7 @@ void rsxd_end(void){
       } }
     int fps_zero=0;
     { static int armed=-1;
-      if(armed<0) armed=getenv("PS3_RSX_FPSKIP")?1:0;
+      if(armed<0) armed=config_advanced("PS3_RSX_FPSKIP")?1:0;
       if(armed){
       static uint32_t fps_h[16]; static int fps_n=0, poll=0;
       if(!poll--){ poll=256; fps_n=0;
@@ -2209,10 +2215,10 @@ void rsxd_end(void){
     for(int u=0;u<16;u++){ tview[u]=white_view_for(tex_target((uint32_t)u));
                            tsamp[u]=g_sampler; }
     static int tdbg=-1;
-    if(tdbg<0) { const char* e=getenv("PS3_RSX_TEXDBG"); tdbg=e?atoi(e):0; }
+    if(tdbg<0) { const char* e=config_advanced("PS3_RSX_TEXDBG"); tdbg=e?atoi(e):0; }
     char tkind[17]; for(int i2=0;i2<17;i2++) tkind[i2]=0;
     static uint32_t whiteu=0xffffffffu;
-    if(whiteu==0xffffffffu){ const char* e=getenv("PS3_RSX_WHITEU");
+    if(whiteu==0xffffffffu){ const char* e=config_advanced("PS3_RSX_WHITEU");
         whiteu=e?(uint32_t)strtoul(e,NULL,16):0u; }
     for(uint32_t u=0;u<16;u++) if((texu&(1u<<u))&&!(whiteu&(1u<<u))){
         RsxTexture* t=&g_rsx.tex[u];
@@ -2496,7 +2502,7 @@ void rsxd_end(void){
     }
     if(g_ptbuf){
         static uint32_t visfp=0; static int vin=-1;
-        if(vin<0){ const char* e=getenv("PS3_RSX_VISFP");
+        if(vin<0){ const char* e=config_advanced("PS3_RSX_VISFP");
                    visfp=e?(uint32_t)strtoul(e,NULL,16):0; vin=1; }
         if(!visfp||visfp==(uint32_t)fnv1a(g_fp_words,g_fp_nwords*4,
                                           0xcbf29ce484222325ull)){
@@ -2606,7 +2612,7 @@ void rsxd_end(void){
       if(sx==0||sy==0){ vp.x=0; vp.y=0;
           vp.width=(float)rt->w; vp.height=(float)rt->h; vp.minDepth=0; vp.maxDepth=1; }
       { static int noflip=-1;
-        if(noflip<0) noflip=getenv("PS3_RSX_NOFLIP")?1:0;
+        if(noflip<0) noflip=config_advanced("PS3_RSX_NOFLIP")?1:0;
         if(noflip&&vp.height<0){ vp.y+=vp.height; vp.height=-vp.height; } }
       { static float lz[8][2]; static int nlz;
         int seen2=0;
@@ -2659,24 +2665,24 @@ void rsxd_end(void){
     DP_T1(DP_REC,t_rec);
     g_rsx.draw_serial++;
     { static int snapn=-2; static int sk=0;
-      if(snapn==-2){ const char* e=getenv("PS3_RSX_SNAPBIG"); snapn=e?atoi(e):0; }
+      if(snapn==-2){ const char* e=config_advanced("PS3_RSX_SNAPBIG"); snapn=e?atoi(e):0; }
       static uint32_t snapea=0xffffffffu;
-      if(snapea==0xffffffffu){ const char* e=getenv("PS3_RSX_SNAPEA");
+      if(snapea==0xffffffffu){ const char* e=config_advanced("PS3_RSX_SNAPEA");
                                snapea=e?(uint32_t)strtoul(e,0,16):0; }
       static int armed=0;
       static long snapfrm=-1;
-      if(snapfrm<0){ const char* e=getenv("PS3_RSX_SNAPFRAME");
+      if(snapfrm<0){ const char* e=config_advanced("PS3_RSX_SNAPFRAME");
                      snapfrm=e?atol(e):0; }
       if(snapfrm){ armed=(long)g_frame>=snapfrm; }
       else if(nf>5000) armed=1;
       int snapcap=snapfrm?48:16;
       static int snapq=-1;
-      if(snapq<0) snapq=getenv("PS3_RSX_SNAPQUAD")?1:0;
+      if(snapq<0) snapq=config_advanced("PS3_RSX_SNAPQUAD")?1:0;
       static uint32_t snaptex=0xffffffffu;
-      if(snaptex==0xffffffffu){ const char* e=getenv("PS3_RSX_SNAPTEX");
+      if(snaptex==0xffffffffu){ const char* e=config_advanced("PS3_RSX_SNAPTEX");
                                 snaptex=e?(uint32_t)strtoul(e,0,16):0; }
       static uint32_t snaparm=0xffffffffu;
-      if(snaparm==0xffffffffu){ const char* e=getenv("PS3_RSX_SNAPARM");
+      if(snaparm==0xffffffffu){ const char* e=config_advanced("PS3_RSX_SNAPARM");
                                 snaparm=e?(uint32_t)strtoul(e,0,16):0; }
       static int armed2=0;
       if(snaparm){
@@ -2754,7 +2760,7 @@ void rsxd_end(void){
           }
       } }
     { static int cdump=-1; static uint32_t cwant; static int cn;
-      if(cdump<0){ const char* e=getenv("PS3_RSX_CDUMP");
+      if(cdump<0){ const char* e=config_advanced("PS3_RSX_CDUMP");
                    cdump=e?1:0; cwant=(e&&e[0]!='1')?(uint32_t)strtoul(e,0,16):0; }
       if(cdump&&cn<4&&(cwant||(texu&(1u<<13)))){
           uint32_t fh=(uint32_t)fnv1a(g_fp_words,g_fp_nwords*4,0xcbf29ce484222325ull);
@@ -2800,7 +2806,7 @@ void rsxd_end(void){
       }
       cdump_done: ; }
     { static uint32_t want=0xffffffffu;
-      if(want==0xffffffffu){ const char* e=getenv("PS3_RSX_DUMPFP");
+      if(want==0xffffffffu){ const char* e=config_advanced("PS3_RSX_DUMPFP");
                              want=e?(uint32_t)strtoul(e,0,16):0; }
       { static int bigdbg=-1; if(bigdbg<0) bigdbg=rsxd_diag_on("PS3_RSX_BIGDRAW","PS3_RSX_NOBIGDRAW");
         int bignew=0;
@@ -2851,7 +2857,7 @@ void rsxd_end(void){
                       dk,rt->ea,texu,nf);
               dk++; } } }
     { static int dbg=-1;
-      if(dbg<0) dbg=getenv("PS3_RSXDBG")?1:0;
+      if(dbg<0) dbg=config_advanced("PS3_RSXDBG")?1:0;
       if(dbg){ static long dn; if(dn++<400)
           fprintf(stderr,"[RSXDBG] draw#%ld rt=0x%x(%ux%u) prim=%u nf=%u nv=%u "
                   "attrs=0x%x tex=0x%x vp=(%.0f,%.0f %.0fx%.0f)\n",
@@ -2887,7 +2893,7 @@ static void rsxd_clear_inner(uint32_t mask){
     VkClearRect cr={.rect=scissor_rect(rt),.layerCount=1};
     if(!cr.rect.extent.width||!cr.rect.extent.height) return;
     static int dbgclr2=-1;
-    if(dbgclr2<0) dbgclr2=getenv("PS3_RSXDBGCLR")?1:0;
+    if(dbgclr2<0) dbgclr2=config_advanced("PS3_RSXDBGCLR")?1:0;
     if(dbgclr2) g_rsx.clear_color=0xffff00ff;
     if(mask&0xf0){
         uint32_t c=g_rsx.clear_color;
@@ -3029,7 +3035,7 @@ double rsxd_bench_line(char* out, size_t cap, int frames){
 
 static void dprof_dump(void){
     if(!dprof_on()) return;
-    { static int bench=-1; if(bench<0) bench=getenv("PS3_BENCH")?1:0;
+    { static int bench=-1; if(bench<0) bench=config_advanced("PS3_BENCH")?1:0;
       if(bench) return; }
     static uint64_t freq, w0; static int frames;
     if(!freq){ LARGE_INTEGER f; QueryPerformanceFrequency(&f); freq=(uint64_t)f.QuadPart; }
@@ -3076,7 +3082,7 @@ static void dprof_dump(void){
 }
 static void cachestats_dump(void){
     static int on=-1;
-    if(on<0) on=getenv("PS3_RSX_CACHESTATS")?1:0;
+    if(on<0) on=config_advanced("PS3_RSX_CACHESTATS")?1:0;
     if(!on) return;
     static uint64_t l_d,l_v,l_s,l_m,l_i,l_b,l_b16;
     if(g_dpdraws<l_d){ l_d=l_v=l_s=l_m=l_i=l_b=l_b16=0; }
@@ -3211,12 +3217,12 @@ int rsxd_flip_present(uint32_t disp_ea, uint32_t w, uint32_t h){
     return r;
 }
 static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
-    { static int wb=-1; if(wb<0) wb=getenv("PS3_RSX_WB")?1:0;
+    { static int wb=-1; if(wb<0) wb=config_advanced("PS3_RSX_WB")?1:0;
       if(g_up>0&&wb) wb_flush(); else g_nwb=0; }
     DP_T0(t_wb);
-    { static int df=-1; if(df<0) df=getenv("PS3_RSX_DUMPF32")?1:0;
-      static int nof=-1; if(nof<0) nof=getenv("PS3_RSX_NOF32WB")?1:0;
-      static int syncwb=-1; if(syncwb<0) syncwb=getenv("PS3_RSX_SYNCF32WB")?1:0;
+    { static int df=-1; if(df<0) df=config_advanced("PS3_RSX_DUMPF32")?1:0;
+      static int nof=-1; if(nof<0) nof=config_advanced("PS3_RSX_NOF32WB")?1:0;
+      static int syncwb=-1; if(syncwb<0) syncwb=config_advanced("PS3_RSX_SYNCF32WB")?1:0;
       if(g_up>0&&!nof){
         if(!syncwb) wb_drain((g_wbslot + WB_SLOTS - 1) % WB_SLOTS, df);
 
@@ -3225,7 +3231,7 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
         rp_end(); cmd_begin();
         for(int i=0;i<NSURF;i++){ Surf* sf=&g_surf[i];
             if(!sf->img||!sf->inited) continue;
-            static int allwb=-1; if(allwb<0) allwb=getenv("PS3_RSX_ALLWB")?1:0;
+            static int allwb=-1; if(allwb<0) allwb=config_advanced("PS3_RSX_ALLWB")?1:0;
             if(sf->isf){ if(sf->w>64) continue; }
             else       { if(!allwb||sf->w>128||sf->h>128) continue; }
             uint32_t need=sf->w*sf->h*(sf->isf?16u:4u);
@@ -3251,8 +3257,8 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
     g_frame++;
     g_fp_epoch++;
     { static int fmark=-1;
-      if(fmark<0) fmark=(getenv("PS3_RSX_TEXDBG")||getenv("PS3_RSX_QPROBE")||
-                         getenv("PS3_RSX_ZPROBE"))?1:0;
+      if(fmark<0) fmark=(config_advanced("PS3_RSX_TEXDBG")||config_advanced("PS3_RSX_QPROBE")||
+                         config_advanced("PS3_RSX_ZPROBE"))?1:0;
       if(fmark) fprintf(stderr,"[FRAME] %llu\n",(unsigned long long)g_frame); }
     if(dprof_on()){
         uint32_t vseg=VBUF_CAP/NFRAME, iseg=IBUF_CAP/NFRAME;
@@ -3323,8 +3329,8 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
     s->layout=0;
     cmd_flush();
     { static int shot2=-2, rtd=-2; static long fc2;
-      if(shot2==-2){ const char* e=getenv("PS3_RSXSHOT"); shot2=e?atoi(e):0;
-                     e=getenv("PS3_RSX_RTDUMP"); rtd=e?atoi(e):0; }
+      if(shot2==-2){ const char* e=config_advanced("PS3_RSXSHOT"); shot2=e?atoi(e):g_default_shot_interval;
+                     e=config_advanced("PS3_RSX_RTDUMP"); rtd=e?atoi(e):0; }
       ++fc2;
       if((shot2>0&&fc2==shot2)||(rtd>0&&(fc2%rtd)==0)){
           for(int i=0;i<NSURF;i++){
@@ -3357,7 +3363,7 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
           }
       } }
     { static int zp=-2; static long fz;
-      if(zp==-2){ const char* e=getenv("PS3_RSX_ZPROBE"); zp=e?atoi(e):0; }
+      if(zp==-2){ const char* e=config_advanced("PS3_RSX_ZPROBE"); zp=e?atoi(e):0; }
       if(zp>0&&((++fz)%zp)==0){
           for(int i=0;i<NSURF;i++){
               Surf* sf=&g_surf[i];
@@ -3402,7 +3408,7 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
           }
       } }
     { static int shot=-2; static long fc;
-      if(shot==-2){ const char* e=getenv("PS3_RSXSHOT"); shot=e?atoi(e):0; }
+      if(shot==-2){ const char* e=config_advanced("PS3_RSXSHOT"); shot=e?atoi(e):g_default_shot_interval; }
       int req=g_shot_req; g_shot_req=0; ++fc;
       if(req||(shot>0&&(fc%shot)==0)){
           VkDeviceSize need=(VkDeviceSize)s->w*s->h*4;

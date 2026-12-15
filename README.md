@@ -83,14 +83,13 @@ This is the long step: around 10 to 15 minutes on a 12-thread CPU. The SPU job f
 
 If you downloaded a release, follow the `README.txt` that comes with it. You only need your decrypted `EBOOT.ELF` and the game's `USRDIR` folder.
 
-For your own build, point `PS3_FS_ROOT` at the game's `USRDIR` folder and start the exe:
+Copy `config.example.ini` to `config.ini` next to `game.exe`. Set `[Game] UsrDir` to the absolute path of your game's `USRDIR` folder, or leave it blank to use `game\USRDIR` next to the executable. Leave `[Game] Eboot` blank to use `game\EBOOT.ELF` or the path supplied when generating the sources. To capture the runtime diagnostics, run:
 
 ```
-set PS3_FS_ROOT=C:\path\to\NPUB31347\USRDIR
 gen\build\game.exe 2> game.log
 ```
 
-Without `PS3_FS_ROOT` the game uses `game\USRDIR` next to `game.exe`. The runtime writes a lot of diagnostics to stderr, so redirect it to a file.
+The game reads `config.ini` on startup. If the file is absent, the built-in defaults apply.
 
 Controllers work through XInput and SDL3, so Xbox pads and a DualShock 4 both work. On the keyboard:
 
@@ -108,31 +107,31 @@ Controllers work through XInput and SDL3, so Xbox pads and a DualShock 4 both wo
 | Enter | Start |
 | Backspace | Select |
 
-A few environment variables you might want:
+A few settings in `config.ini`:
 
-| Variable | Effect |
+| Setting | Effect |
 | --- | --- |
-| `PS3_FS_ROOT` | The game's `USRDIR` folder |
-| `PS3_FUEL` | Sortie tickets granted per refill (default 6). `0` turns the offline fuel patch off |
-| `PS3_AUDIO_VOL` | Master volume, default `1.0` |
-| `PS3_PRESENT` | `fifo` waits for your monitor's vsync. The default is `mailbox` when the driver offers it |
-| `PS3_PROF=1` | Enables the profiler. F7 starts and stops a recording, written to `out/` |
+| `[Game] Fuel` | Sortie tickets granted per refill (default 6). `0` turns the offline fuel patch off |
+| `[Audio] Volume` | Master volume, default `1.0` |
+| `[Video] Present` | `fifo` waits for your monitor's vsync. The default is `mailbox` when the driver offers it |
+| `[Advanced] PROF` | Set to `1` to enable the profiler. F7 starts and stops a recording in `out/` |
+
+Put other runtime and replay diagnostic settings under `[Advanced]`. Use their previous names without the `PS3_` prefix, for example `RSXTRACE = 1`. For switches enabled by the presence of a value, leave the value blank to disable them. Put comments on separate lines.
 
 F8 writes a full state snapshot to `out/` and F9 starts or stops a gameplay capture that `rsxreplay` can play back. Both are for debugging.
 
 ### RPCN sign-in
 
-Set these environment variables for the game process to use RPCN protocol 32.
-Without `PS3_RPCN_HOST`, startup uses the existing offline runtime.
+Fill in the `[RPCN]` section to use RPCN protocol 32. Leave `Host` blank for offline mode.
 
-| Variable | Value |
+| Key | Value |
 | --- | --- |
-| `PS3_RPCN_HOST` | RPCN host name or IP address, without a scheme or port |
-| `PS3_RPCN_PORT` | RPCN TCP port. Defaults to `31313` |
-| `PS3_RPCN_NPID` | RPCN account ID |
-| `PS3_RPCN_PASSWORD` | Derived RPCN password value from the `Password` field in your own RPCS3 `rpcn.yml` |
-| `PS3_RPCN_TOKEN` | RPCN token if the server requires one |
-| `PS3_RPCN_CERT_SHA256` | For a self-signed server, the SHA-256 fingerprint of its TLS certificate as 64 hex digits. Omit this for normal Windows certificate and host-name validation |
+| `Host` | RPCN host name or IP address, without a scheme or port |
+| `Port` | RPCN TCP port. Defaults to `31313` |
+| `NpId` | RPCN account ID |
+| `Password` | Derived RPCN password value from the `Password` field in your own RPCS3 `rpcn.yml` |
+| `Token` | RPCN token if the server requires one |
+| `CertSha256` | For a self-signed server, the SHA-256 fingerprint of its TLS certificate as 64 hex digits. Omit this for normal Windows certificate and host-name validation |
 
 The client reads the certificate fingerprint before sending credentials. Obtain it directly from the server operator or the server's `cert.pem`. The client keeps these settings out of the game log. During sign-in the runtime uses the RPCN account profile and network clock. Guest NP ticket requests return the bytes issued by RPCN. ACI's HTTP backend, matchmaking rooms and P2P gameplay still require their own integration.
 

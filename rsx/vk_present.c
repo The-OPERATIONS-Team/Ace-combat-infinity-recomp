@@ -1,3 +1,4 @@
+#include "config.h"
 #include "vk_present.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,7 +77,7 @@ static int create_swapchain(void){
       if(npm>16) npm=16;
       vkGetPhysicalDeviceSurfacePresentModesKHR(g_pdev,g_surf,&npm,pms);
       VkPresentModeKHR want=VK_PRESENT_MODE_MAILBOX_KHR;
-      const char* e=getenv("PS3_PRESENT");
+      const char* e=config_get("Video", "Present");
       if(e&&!_stricmp(e,"fifo")) want=VK_PRESENT_MODE_FIFO_KHR;
       if(e&&!_stricmp(e,"immediate")) want=VK_PRESENT_MODE_IMMEDIATE_KHR;
       for(uint32_t i=0;i<npm;i++) if(pms[i]==want) pm=want; }
@@ -188,7 +189,7 @@ int rsxvk_init(void){
     const char* const* sdlext=SDL_Vulkan_GetInstanceExtensions(&next);
     if(!sdlext){ fprintf(stderr,"[RSXVK] GetInstanceExtensions: %s\n",SDL_GetError()); return 0; }
     const char* layers[1]; uint32_t nlayers=0;
-    if(getenv("PS3_VKVALIDATE")) layers[nlayers++]="VK_LAYER_KHRONOS_validation";
+    if(config_advanced("PS3_VKVALIDATE")) layers[nlayers++]="VK_LAYER_KHRONOS_validation";
     VkApplicationInfo ai={ .sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName="aci-recomp", .apiVersion=VK_API_VERSION_1_1 };
     VkInstanceCreateInfo ici={ .sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -448,7 +449,7 @@ static SDL_AudioStream* g_aout;
 static int              g_aout_failed;
 
 static void aout_init(void){
-    const char* e=getenv("PS3_AUDIO");
+    const char* e=config_advanced("PS3_AUDIO");
     if(e && e[0]=='0'){ fprintf(stderr,"[AUDIO] host output disabled (PS3_AUDIO=0)\n"); return; }
     if(!SDL_InitSubSystem(SDL_INIT_AUDIO)){
         fprintf(stderr,"[AUDIO] SDL audio unavailable: %s\n",SDL_GetError()); return; }

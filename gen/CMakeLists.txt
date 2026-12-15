@@ -76,6 +76,7 @@ add_executable(game
   ppc_main.c
   ppc_hle.c
   ppu_rt.c
+  config.c
   rpcn.c
   spu_rt.c
   spu_interp.c
@@ -361,8 +362,15 @@ target_link_libraries(game PRIVATE "$ENV{VULKAN_SDK}/Lib/vulkan-1.lib"
   "${RSX_SDL3_ROOT}/lib/x64/SDL3.lib" user32 gdi32 ws2_32 secur32 crypt32)
 add_custom_command(TARGET game POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RSX_SDL3_ROOT}/lib/x64/SDL3.dll" $<TARGET_FILE_DIR:game>)
+add_custom_command(TARGET game POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/../config.example.ini" "$<TARGET_FILE_DIR:game>/config.example.ini"
+  VERBATIM)
+set_property(TARGET game APPEND PROPERTY LINK_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/../config.example.ini")
 
 add_executable(rsxreplay
+  config.c
   ../rsx/replay_main.c
   ../rsx/capture.c
   ../rsx/lz4mini.c
@@ -384,5 +392,10 @@ add_executable(rsxreplay
 )
 target_include_directories(rsxreplay PRIVATE "$ENV{VULKAN_SDK}/Include"
   "${RSX_SDL3_ROOT}/include" "${CMAKE_CURRENT_SOURCE_DIR}/../rsx")
+set_property(SOURCE
+  ../rsx/capture.c ../rsx/fp_spirv.c ../rsx/gcm_decode.c ../rsx/hprof.c
+  ../rsx/ptrace.c ../rsx/replay_main.c ../rsx/statecap.c ../rsx/vk_draw.c
+  ../rsx/vk_present.c ../rsx/vp_spirv.c
+  APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(rsxreplay PRIVATE "$ENV{VULKAN_SDK}/Lib/vulkan-1.lib"
   "${RSX_SDL3_ROOT}/lib/x64/SDL3.lib" user32 gdi32)
