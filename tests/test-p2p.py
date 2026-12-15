@@ -10,7 +10,7 @@ work=tempfile.TemporaryDirectory(dir=exe.parent)
 base=Path(work.name)
 port=43133
 cert=rpcn/'cert.pem'
-pin=hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+fingerprint=hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).digest()
 ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 ctx.check_hostname=False
 ctx.load_verify_locations(cafile=str(cert))
@@ -51,7 +51,7 @@ try:
         # config.ini is resolved relative to the process image.
         (d/exe.name).write_bytes(exe.read_bytes())
         ip='127.0.0.2' if role=='host' else '127.0.0.3'
-        (d/'config.ini').write_text(f'[RPCN]\nBindAddress={ip}\nHost=127.0.0.1\nPort={port}\nNpId={who}\nPassword={pw}\nCertSha256={pin}\n')
+        (d/'config.ini').write_text(f'[RPCN]\nBindAddress={ip}\nHost=127.0.0.1\nPort={port}\nNpId={who}\nPassword={pw}\n')
         log=base/('p2p-'+role+'.log')
         child=start(d/exe.name,[role,*sys.argv[3:]],d,log)
         if role=='host':
@@ -63,6 +63,9 @@ try:
             else: raise RuntimeError('Host did not create room')
     assert child.wait(18)==0,log.read_text()
     assert host.wait(18)==0,(base/'p2p-host.log').read_text()
+    endpoint=hashlib.sha256(f'127.0.0.1:{port}'.encode()).hexdigest()
+    for role in ('host','guest'):
+        assert (base/f'p2p-{role}'/'rpcn-trust'/f'{endpoint}.sha256').read_bytes()==fingerprint
     for output in ((base/'p2p-host.log').read_text(),log.read_text()):
         assert 'RPCN UDP mapping confirmed' in output and 'duplex UDP passed' in output
         print(output)

@@ -38,8 +38,8 @@ typedef struct {
 
 typedef struct {
     char host[256], port[6], npid[RPCN_NPID_SIZE], password[256], token[256];
-    unsigned char fingerprint[32];
-    int pinned;
+    unsigned char legacy_pin[32];
+    int have_legacy_pin;
 } RpcnConfig;
 
 static SRWLOCK session_lock = SRWLOCK_INIT;
@@ -165,14 +165,15 @@ static int read_config(RpcnConfig* cfg)
     unsigned long port = strtoul(cfg->port, &end, 10);
     if (*end || !port || port > 65535 || strspn(cfg->port, "0123456789") != strlen(cfg->port))
         return 0;
+    snprintf(cfg->port, sizeof(cfg->port), "%lu", port);
     if (pin[0]) {
         if (strlen(pin) != 64) return 0;
-        for (unsigned i = 0; i < sizeof(cfg->fingerprint); i++) {
+        for (unsigned i = 0; i < sizeof(cfg->legacy_pin); i++) {
             int hi = hex_digit(pin[i * 2]), lo = hex_digit(pin[i * 2 + 1]);
             if (hi < 0 || lo < 0) return 0;
-            cfg->fingerprint[i] = (unsigned char)((hi << 4) | lo);
+            cfg->legacy_pin[i] = (unsigned char)((hi << 4) | lo);
         }
-        cfg->pinned = 1;
+        cfg->have_legacy_pin = 1;
     }
     return 1;
 }
@@ -297,17 +298,135 @@ static void tls_keep_extra(RpcnConnection* conn, const SecBuffer* buffers, unsig
     conn->cipher_size = extra;
 }
 
-static int tls_check_pin(RpcnConnection* conn, const RpcnConfig* cfg)
+static int sha256(const void* data, DWORD length, unsigned char hash[32])
+{
+    DWORD size = 32;
+    return CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, NULL, data, length, hash, &size) && size == 32;
+}
+
+static int trust_path(const RpcnConfig* cfg, wchar_t directory[MAX_PATH], wchar_t file[MAX_PATH])
+{
+    static const wchar_t hex[] = L"0123456789abcdef";
+    char endpoint[sizeof(cfg->host) + sizeof(cfg->port)];
+    int length = snprintf(endpoint, sizeof(endpoint), "%s:%s", cfg->host, cfg->port);
+    if (length < 0 || (size_t)length >= sizeof(endpoint)) return 0;
+    for (int i = 0; i < length; i++)
+        if (endpoint[i] >= 'A' && endpoint[i] <= 'Z') endpoint[i] += 'a' - 'A';
+    unsigned char hash[32];
+    if (!sha256(endpoint, (DWORD)length, hash)) return 0;
+    wchar_t key[65];
+    for (size_t i = 0; i < sizeof(hash); i++) {
+        key[i * 2] = hex[hash[i] >> 4];
+        key[i * 2 + 1] = hex[hash[i] & 15];
+    }
+    key[64] = 0;
+
+    DWORD path_length = GetModuleFileNameW(NULL, directory, MAX_PATH);
+    if (!path_length || path_length >= MAX_PATH) return 0;
+    wchar_t* name = wcsrchr(directory, L'\\');
+    if (!name || wcscpy_s(name + 1, MAX_PATH - (name + 1 - directory), L"rpcn-trust")) return 0;
+    return swprintf_s(file, MAX_PATH, L"%ls\\%ls.sha256", directory, key) >= 0;
+}
+
+/* A missing record is distinct from a changed certificate or an unreadable record. */
+static int read_trust(const wchar_t* path, const unsigned char hash[32])
+{
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? 0 : -1;
+    }
+    unsigned char stored[33];
+    DWORD size;
+    int match = ReadFile(file, stored, sizeof(stored), &size, NULL) && size == 32 && !memcmp(stored, hash, 32);
+    CloseHandle(file);
+    return match ? 1 : -1;
+}
+
+static int save_trust(const wchar_t* directory, const wchar_t* path, const unsigned char hash[32])
+{
+    if (!CreateDirectoryW(directory, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
+    wchar_t temporary[MAX_PATH];
+    if (!GetTempFileNameW(directory, L"rpc", 0, temporary)) return 0;
+    HANDLE file = CreateFileW(temporary, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    int written = 0;
+    if (file != INVALID_HANDLE_VALUE) {
+        DWORD size;
+        written = WriteFile(file, hash, 32, &size, NULL) && size == 32 && FlushFileBuffers(file);
+        CloseHandle(file);
+    }
+    if (written && MoveFileExW(temporary, path, MOVEFILE_WRITE_THROUGH)) return 1;
+    DeleteFileW(temporary);
+    return read_trust(path, hash) == 1;
+}
+
+static int validate_chain(PCCERT_CONTEXT cert, const char* target, int* self_signed)
+{
+    wchar_t host[256];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, target, -1, host, ARRAYSIZE(host))) return 0;
+    LPSTR usage = szOID_PKIX_KP_SERVER_AUTH;
+    CERT_CHAIN_PARA params = {.cbSize = sizeof(params),
+        .RequestedUsage = {.dwType = USAGE_MATCH_TYPE_AND, .Usage = {1, &usage}}};
+    PCCERT_CHAIN_CONTEXT chain;
+    if (!CertGetCertificateChain(NULL, cert, NULL, cert->hCertStore, &params,
+                                 CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, NULL, &chain))
+        return 0;
+    SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl = {.cbSize = sizeof(ssl), .dwAuthType = AUTHTYPE_SERVER,
+                                            .pwszServerName = host};
+    CERT_CHAIN_POLICY_PARA policy = {.cbSize = sizeof(policy), .pvExtraPolicyPara = &ssl};
+    CERT_CHAIN_POLICY_STATUS result = {.cbSize = sizeof(result)};
+    int ok = CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &policy, &result) &&
+             result.dwError == 0;
+    *self_signed = chain->cChain == 1 && chain->rgpChain[0]->cElement == 1 &&
+        chain->TrustStatus.dwErrorStatus == CERT_TRUST_IS_UNTRUSTED_ROOT &&
+        (chain->rgpChain[0]->rgpElement[0]->TrustStatus.dwInfoStatus & CERT_TRUST_IS_SELF_SIGNED) &&
+        CryptVerifyCertificateSignatureEx(0, cert->dwCertEncodingType, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT,
+            (void*)cert, CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, (void*)cert, 0, NULL);
+    CertFreeCertificateChain(chain);
+    return ok;
+}
+
+static int tls_verify_certificate(RpcnConnection* conn, const RpcnConfig* cfg)
 {
     PCCERT_CONTEXT cert = NULL;
     if (QueryContextAttributesA(&conn->context, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &cert) != SEC_E_OK)
         return 0;
-    unsigned char fingerprint[32];
-    DWORD size = sizeof(fingerprint);
-    int ok = CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, NULL,
-                                  cert->pbCertEncoded, cert->cbCertEncoded, fingerprint, &size) &&
-             size == sizeof(fingerprint) && !memcmp(fingerprint, cfg->fingerprint, size) &&
-             CertVerifyTimeValidity(NULL, cert->pCertInfo) == 0;
+    int ok = 0;
+    unsigned char hash[32];
+    wchar_t directory[MAX_PATH], path[MAX_PATH];
+    if (CertVerifyTimeValidity(NULL, cert->pCertInfo) ||
+        !sha256(cert->pbCertEncoded, cert->cbCertEncoded, hash) ||
+        !trust_path(cfg, directory, path)) goto done;
+
+    int stored = read_trust(path, hash);
+    if (stored < 0) {
+        fprintf(stderr, "[RPCN] Certificate changed or trust record is unreadable: %ls\n", path);
+        goto done;
+    }
+    if (stored) {
+        ok = 1;
+        goto done;
+    }
+
+    int self_signed = 0;
+    if (cfg->have_legacy_pin) {
+        if (memcmp(cfg->legacy_pin, hash, sizeof(hash))) {
+            fprintf(stderr, "[RPCN] Certificate differs from the previous configuration fingerprint.\n");
+            goto done;
+        }
+    } else if (validate_chain(cert, cfg->host, &self_signed)) {
+        ok = 1;
+        goto done;
+    } else if (!self_signed) {
+        goto done;
+    }
+    ok = save_trust(directory, path, hash);
+    if (ok) fprintf(stderr, "[RPCN] Saved the server certificate fingerprint: %ls\n", path);
+    else fprintf(stderr, "[RPCN] Could not persist the server certificate fingerprint: %ls\n", path);
+
+done:
     CertFreeCertificateContext(cert);
     return ok;
 }
@@ -320,8 +439,7 @@ static int tls_connect(RpcnConnection* conn, const RpcnConfig* cfg)
     SCHANNEL_CRED cfg_tls = {0};
     cfg_tls.dwVersion = SCHANNEL_CRED_VERSION;
     cfg_tls.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
-    cfg_tls.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO |
-                      (cfg->pinned ? SCH_CRED_MANUAL_CRED_VALIDATION : SCH_CRED_AUTO_CRED_VALIDATION);
+    cfg_tls.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO | SCH_CRED_MANUAL_CRED_VALIDATION;
     TimeStamp expiry;
     if (AcquireCredentialsHandleA(NULL, UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL,
                                  &cfg_tls, NULL, NULL, &conn->creds, &expiry) != SEC_E_OK)
@@ -357,8 +475,8 @@ static int tls_connect(RpcnConnection* conn, const RpcnConfig* cfg)
         tls_keep_extra(conn, in, 2);
         if (result == SEC_E_OK) {
             SecPkgContext_StreamSizes sizes;
-            if (cfg->pinned && !tls_check_pin(conn, cfg)) {
-                fprintf(stderr, "[RPCN] Certificate fingerprint or validity mismatch.\n");
+            if (!tls_verify_certificate(conn, cfg)) {
+                fprintf(stderr, "[RPCN] Server certificate validation failed.\n");
                 return 0;
             }
             if (QueryContextAttributesA(&conn->context, SECPKG_ATTR_STREAM_SIZES, &sizes) != SEC_E_OK ||

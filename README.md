@@ -131,9 +131,10 @@ Fill in the `[RPCN]` section to use RPCN protocol 32. Leave `Host` blank for off
 | `NpId` | RPCN account ID |
 | `Password` | Derived RPCN password value from the `Password` field in your own RPCS3 `rpcn.yml` |
 | `Token` | RPCN token if the server requires one |
-| `CertSha256` | For a self-signed server, the SHA-256 fingerprint of its TLS certificate as 64 hex digits. Omit this for normal Windows certificate and host-name validation |
 
-The client reads the certificate fingerprint before sending credentials. Obtain it directly from the server operator or the server's `cert.pem`. The client keeps these settings out of the game log. During sign-in the runtime uses the RPCN account profile and network clock. Guest NP ticket requests return the bytes issued by RPCN.
+The client reads the server certificate on every TLS connection, including reconnects, and validates it before sending credentials. It uses Windows trust for CA-signed certificates. On the first connection to a self-signed server, it saves that certificate's SHA-256 fingerprint under `rpcn-trust` next to `game.exe`, with a separate record for each host and port. An existing `CertSha256` setting can seed the trust record. After a successful connection you can remove the setting from `config.ini`. If the server replaces its self-signed certificate, verify the replacement with the server operator, then delete the trust record named in the game log and connect again.
+
+During sign-in the runtime uses the RPCN account profile and network clock. Guest NP ticket requests return the bytes issued by RPCN.
 
 ### ACI game server
 
