@@ -1,5 +1,6 @@
 #include "config.h"
 #include "hprof.h"
+#include "vk_present.h"
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -516,7 +517,7 @@ static LONGLONG tick_early(LONGLONG qfreq){
 }
 
 static int poll_toggle(void){
-    int toggle=(GetAsyncKeyState(g_key)&1)!=0;
+    int toggle=rsxvk_key_pressed(g_key);
     if(!toggle){ FILE* t=fopen("prof.on","rb"); if(t){ fclose(t); remove("prof.on"); toggle=1; } }
     return toggle;
 }
@@ -610,6 +611,6 @@ void hprof_init(HprofLabeler labeler){
     waits_init();
     CreateThread(NULL,0,prof_main,NULL,0,NULL);
     if(g_auto_s) fprintf(stderr,"[PROF] sampling at %d Hz, a report every %d s into out/prof_*.txt\n",g_hz,g_auto_s);
-    else fprintf(stderr,"[PROF] armed (%d Hz): F7 (read globally, any window has focus) or a prof.on file in the cwd starts a window, "
+    else fprintf(stderr,"[PROF] armed (%d Hz): F7 in the game window or a prof.on file in the cwd starts a window, "
                         "F7 again writes out/prof_*.txt\n",g_hz);
 }

@@ -1,5 +1,6 @@
 #include "config.h"
 #include "statecap.h"
+#include "vk_present.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -197,7 +198,7 @@ static DWORD WINAPI hotkey_thread(LPVOID p){
     for(;;){
         Sleep(40);
         int fire=0; const char* why=0;
-        if(GetAsyncKeyState(key)&1){ fire=1; why="hotkey"; }
+        if(rsxvk_key_pressed(key)){ fire=1; why="hotkey"; }
         if(!fire){
             FILE* f=fopen("snap.on","rb");
             if(f){ char b[96]; size_t r=fread(b,1,sizeof b-1,f); b[r]=0; fclose(f);

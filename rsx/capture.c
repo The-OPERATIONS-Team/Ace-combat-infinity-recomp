@@ -4,6 +4,7 @@
 #include "lz4mini.h"
 #include "mtrace.h"
 #include "ptrace.h"
+#include "vk_present.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -535,7 +536,7 @@ static DWORD WINAPI cap_hotkey(LPVOID p){
     DWORD last = 0;
     for(;;){
         Sleep(40);
-        if(!(GetAsyncKeyState(key) & 1)) continue;
+        if(!rsxvk_key_pressed(key)) continue;
         DWORD now = GetTickCount();
         if(last && now - last < 500) continue;
         last = now;

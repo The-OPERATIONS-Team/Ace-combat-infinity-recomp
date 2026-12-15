@@ -6,9 +6,12 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 
 static int              g_state = 0;
 static SDL_Window*      g_win;
+static HWND             g_window_handle;
 static void pad_init(void);
 static void aout_init(void);
 static VkInstance       g_inst;
@@ -184,6 +187,9 @@ int rsxvk_init(void){
     g_win=SDL_CreateWindow("Ace Combat Infinity (recomp)",1280,720,
                            SDL_WINDOW_VULKAN|SDL_WINDOW_RESIZABLE);
     if(!g_win){ fprintf(stderr,"[RSXVK] CreateWindow: %s\n",SDL_GetError()); return 0; }
+    HWND hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(g_win),
+                                       SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    __atomic_store_n(&g_window_handle, hwnd, __ATOMIC_RELEASE);
 
     Uint32 next=0;
     const char* const* sdlext=SDL_Vulkan_GetInstanceExtensions(&next);
@@ -492,8 +498,14 @@ void rsxvk_set_title(const char* s){
 }
 
 int rsxvk_has_focus(void){
-    if(g_state<=0||!g_win) return 0;
-    return (SDL_GetWindowFlags(g_win)&SDL_WINDOW_INPUT_FOCUS)!=0;
+    HWND window = __atomic_load_n(&g_window_handle, __ATOMIC_ACQUIRE);
+    return window && window == GetForegroundWindow();
+}
+
+int rsxvk_key_pressed(int key){
+    /* Consume the transition in the background so it cannot fire on return. */
+    int pressed = GetAsyncKeyState(key) & 1;
+    return pressed && rsxvk_has_focus();
 }
 
 void rsxvk_pump_tick(void){

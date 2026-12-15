@@ -14,6 +14,7 @@ void rsxvk_pump_tick(void);
 void rsxvk_set_title(const char* s);
 
 int rsxvk_has_focus(void);
+int rsxvk_key_pressed(int key);
 
 typedef struct {
     uint16_t d1, d2;

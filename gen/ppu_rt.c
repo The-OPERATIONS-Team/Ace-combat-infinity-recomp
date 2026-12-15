@@ -3606,22 +3606,24 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
             pad_stick(sp.rx,sp.ry,(int)rdz,rsn,rcv,&rx,&ry);
         }
     }
-    #define KD(vk) (GetAsyncKeyState(vk) & 0x8000)
-    if(KD(VK_RETURN)) d1 |= 1u<<3;
-    if(KD(VK_BACK))   d1 |= 1u<<0;
-    if(KD(VK_UP))     d1 |= 1u<<4;  if(KD(VK_RIGHT)) d1 |= 1u<<5;
-    if(KD(VK_DOWN))   d1 |= 1u<<6;  if(KD(VK_LEFT))  d1 |= 1u<<7;
-    if(KD('X') || KD(VK_SPACE)) d2 |= 1u<<6;
-    if(KD('C'))       d2 |= 1u<<5;
-    if(KD('V'))       d2 |= 1u<<7;
-    if(KD('T'))       d2 |= 1u<<4;
-    if(KD('Q'))       d2 |= 1u<<2;  if(KD('E')) d2 |= 1u<<3;
-    if(KD('1'))       d2 |= 1u<<0;  if(KD('3')) d2 |= 1u<<1;
-    if(KD('W')) ly = 0;   if(KD('S')) ly = 255;
-    if(KD('A')) lx = 0;   if(KD('D')) lx = 255;
-    if(KD('I')) ry = 0;   if(KD('K')) ry = 255;
-    if(KD('J')) rx = 0;   if(KD('L')) rx = 255;
-    #undef KD
+    if(rsxvk_has_focus()){
+        #define KD(vk) (GetAsyncKeyState(vk) & 0x8000)
+        if(KD(VK_RETURN)) d1 |= 1u<<3;
+        if(KD(VK_BACK))   d1 |= 1u<<0;
+        if(KD(VK_UP))     d1 |= 1u<<4;  if(KD(VK_RIGHT)) d1 |= 1u<<5;
+        if(KD(VK_DOWN))   d1 |= 1u<<6;  if(KD(VK_LEFT))  d1 |= 1u<<7;
+        if(KD('X') || KD(VK_SPACE)) d2 |= 1u<<6;
+        if(KD('C'))       d2 |= 1u<<5;
+        if(KD('V'))       d2 |= 1u<<7;
+        if(KD('T'))       d2 |= 1u<<4;
+        if(KD('Q'))       d2 |= 1u<<2;  if(KD('E')) d2 |= 1u<<3;
+        if(KD('1'))       d2 |= 1u<<0;  if(KD('3')) d2 |= 1u<<1;
+        if(KD('W')) ly = 0;   if(KD('S')) ly = 255;
+        if(KD('A')) lx = 0;   if(KD('D')) lx = 255;
+        if(KD('I')) ry = 0;   if(KD('K')) ry = 255;
+        if(KD('J')) rx = 0;   if(KD('L')) rx = 255;
+        #undef KD
+    }
     w[0]=0; w[1]=0; w[2]=d1; w[3]=d2;
     w[4]=(uint16_t)rx; w[5]=(uint16_t)ry; w[6]=(uint16_t)lx; w[7]=(uint16_t)ly;
     for(int i=8;i<24;i++) w[i]=0;
