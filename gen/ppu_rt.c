@@ -4271,9 +4271,18 @@ static int misc_hle(const char* name, PPUContext* ctx){
         uint32_t o=(uint32_t)R(3);
         if(o){ PPU_STW(g_base,o,1); PPU_STW(g_base,o+4,(uint32_t)-1); PPU_STW(g_base,o+8,(uint32_t)-1); PPU_STW(g_base,o+12,0); }
         R(3)=0; return 1; }
-    if (IS("sceNpManagerGetEntitlementById") && rpcn_enabled()){
-        /* RPCN's NP tickets do not carry PS Store entitlements. */
-        R(3)=0x8002aa06u; return 1;
+    if (IS("sceNpManagerGetEntitlementById")){
+        /* Match OEL's extra-content patch at 0x1d79d0. The caller clears the result buffer. */
+        if(ctx->lr==0x1d79d4u){
+            static LONG reported;
+            if(!InterlockedExchange(&reported,1))
+                fprintf(stderr,"[ENTITLEMENT] Skipping the game's PS Store rights check.\n");
+            R(3)=0; return 1;
+        }
+        if(rpcn_enabled()){
+            /* RPCN's NP tickets do not carry PS Store entitlements. */
+            R(3)=0x8002aa06u; return 1;
+        }
     }
     if (IS("sceNpManagerGetNetworkTime")){
         if(rpcn_enabled()){
