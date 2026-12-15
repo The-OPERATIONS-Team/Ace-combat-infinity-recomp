@@ -149,7 +149,7 @@ Url = http://127.0.0.1:43180
 
 The client sends the game's HTTP requests to this origin, including the RPCN-issued ticket in `/Wind/authorize`. For an HTTPS origin the certificate must be trusted by Windows. Leave both `[RPCN] Host` and `[GameServer] Url` blank to play offline.
 
-On first online sign-in, the game can ask to display its agreement. The runtime prompts before opening the page in the Windows default browser. If your server operator provides the agreement at a different address, set `[GameServer] EulaUrl` to that page. Review the agreement in the browser before answering the game's Windows dialog.
+The runtime automatically completes the agreement step whenever the game requests it during sign-in.
 
 With both `[RPCN] Host` and `[GameServer] Url` configured, the game reads and writes cloud saves and counters through RPCN Title User Storage (TUS). Use the same RPCN server and account to resume progress on another installation. An empty slot starts a new save. An RPCN or storage error is reported to the game.
 

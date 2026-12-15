@@ -21,7 +21,6 @@
 #include <io.h>
 #ifdef _WIN32
 #include <windows.h>
-#include <shellapi.h>
 #include <tlhelp32.h>
 #include <xinput.h>
 #include <math.h>
@@ -3551,42 +3550,7 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
 static uint32_t g_sucb[4], g_suarg[4];
 static uint64_t g_suevt[16][2]; static int g_suevt_n;
 enum { BROWSER_INITIALIZED = 1, BROWSER_SHUTDOWN = 4, BROWSER_UNLOADED = 7 };
-static uint32_t g_browser_cb, g_browser_event, g_browser_error_cb;
-static int g_browser_failed, g_browser_accepted;
-
-static int browser_show_agreement(uint32_t address)
-{
-    static const char legacy_url[] = "http://projectaces-newtitle.bngames.net/project_events_eula/";
-    if (!address || address >= g_size) return 0;
-    const char* guest_url = (const char*)g_base + address;
-    size_t available = g_size - address < 2048 ? (size_t)(g_size - address) : 2048;
-    if (!memchr(guest_url, 0, available) || strncmp(guest_url, legacy_url, sizeof(legacy_url) - 1))
-        return 0;
-
-    const char* url = config_get("GameServer", "EulaUrl");
-    if (!url) url = guest_url;
-    wchar_t wide_url[2048];
-    if ((strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) ||
-        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, wide_url, ARRAYSIZE(wide_url))) {
-        fprintf(stderr, "[HTTP] [GameServer] EulaUrl must be an HTTP or HTTPS URL.\n");
-        g_browser_failed = 1;
-    } else {
-        const wchar_t* title = L"ACE COMBAT INFINITY";
-        int choice = MessageBoxW(NULL, L"Open the agreement in your web browser?",
-                                 title, MB_OKCANCEL | MB_ICONINFORMATION);
-        if (choice != IDOK ||
-            (INT_PTR)ShellExecuteW(NULL, L"open", wide_url, NULL, NULL, SW_SHOWNORMAL) <= 32) {
-            g_browser_failed = 1;
-        } else {
-            g_browser_accepted = MessageBoxW(NULL,
-                L"After reviewing the agreement in your browser, do you accept it and want to sign in?",
-                title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES;
-            g_browser_failed = !g_browser_accepted;
-        }
-    }
-    g_browser_event = BROWSER_UNLOADED;
-    return 1;
-}
+static uint32_t g_browser_cb, g_browser_event;
 static int g_netstart_phase;
 static DWORD g_netstart_t0;
 static uint32_t g_netstart_result;
@@ -4163,11 +4127,14 @@ static int misc_hle(const char* name, PPUContext* ctx){
         R(3)=0; return 1;
     }
     if (IS("cellWebBrowserConfigSetErrorHook2")) {
-        g_browser_error_cb=(uint32_t)R(4);
         R(3)=0; return 1;
     }
-    if (IS("cellWebBrowserCreate2") && config_get("GameServer", "Url") &&
-        browser_show_agreement((uint32_t)R(4))) { R(3)=0; return 1; }
+    /* Identify NPUB31347's agreement flow by its browser callback. */
+    if (IS("cellWebBrowserCreate2") && g_browser_cb && (uint64_t)g_browser_cb+8<=g_size &&
+        PPU_LW(g_base,g_browser_cb)==0x1ac58cu) {
+        g_browser_event=BROWSER_UNLOADED;
+        R(3)=0; return 1;
+    }
     if (IS("cellWebBrowserShutdown")) { g_browser_event=BROWSER_SHUTDOWN; R(3)=0; return 1; }
     if (IS("cellSysutilCheckCallback")){
         if(g_netstart_phase==1){ sysutil_push(0x0801,0); g_netstart_phase=2; g_netstart_t0=GetTickCount(); }
@@ -4202,15 +4169,10 @@ static int misc_hle(const char* name, PPUContext* ctx){
         if(g_browser_event){
             uint32_t event=g_browser_event;
             g_browser_event=0;
-            if(g_browser_accepted){
-                g_browser_accepted=0;
-                /* Use NPUB31347's native AcceptEULA handler after the Windows prompt. */
-                if(g_browser_cb && PPU_LW(g_base,g_browser_cb)==0x1ac58cu)
-                    sysutil_call_guest_code(0xa8b68u,PPU_LW(g_base,g_browser_cb+4),0,0,0,0,0,0,0);
-            }
-            if(g_browser_failed){
-                g_browser_failed=0;
-                if(g_browser_error_cb) sysutil_call_guest(g_browser_error_cb,1,0,0);
+            if(event==BROWSER_UNLOADED){
+                /* Complete the game's AcceptEULA step before delivering the browser event. */
+                fprintf(stderr,"[EULA] Completing agreement flow automatically.\n");
+                sysutil_call_guest_code(0xa8b68u,PPU_LW(g_base,g_browser_cb+4),0,0,0,0,0,0,0);
             }
             if(g_browser_cb) sysutil_call_guest(g_browser_cb,event,0,0);
         }
