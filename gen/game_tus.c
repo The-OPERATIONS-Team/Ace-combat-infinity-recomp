@@ -44,6 +44,7 @@ typedef struct {
     uint32_t id, title;
     unsigned command;
     uint32_t slot, result, out, data_out, capacity, count;
+    uint64_t variable_delta;
     char npid[RPCN_NPID_SIZE];
     RpcnJob* job;
     Status read_status;
@@ -331,6 +332,10 @@ static uint32_t decode_variables(Transaction* tx, Bytes msg, uint8_t* base)
     Status vars[MAX_SLOTS] = {0};
     if (tx->command == ADD_VARIABLE) {
         if (!decode_status(msg, vars, 1)) return BAD_REPLY;
+        /* RPCN can return the updated counter in both fields. Recover the
+           previous value from the atomic addition without another request. */
+        if (vars->has_data && vars->old_value == vars->value)
+            vars->old_value = vars->value - tx->variable_delta;
         write_status(base, tx->out, VARIABLE_SIZE, vars);
         return 0;
     }
@@ -502,6 +507,7 @@ static uint32_t variables(Transaction* tx, PPUContext* ctx, uint8_t* base, uint6
     tx->command = command;
     tx->count = count;
     tx->out = out;
+    tx->variable_delta = command == ADD_VARIABLE ? ctx->r[6] : 0;
     return queue_request(tx, packet, e.size);
 }
 
