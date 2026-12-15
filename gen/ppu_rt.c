@@ -8,6 +8,7 @@
 #include "capture.h"
 #include "mtrace.h"
 #include "rpcn.h"
+#include "game_http.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 #include <io.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #include <xinput.h>
 #include <math.h>
@@ -3545,6 +3547,43 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
 
 static uint32_t g_sucb[4], g_suarg[4];
 static uint64_t g_suevt[16][2]; static int g_suevt_n;
+enum { BROWSER_INITIALIZED = 1, BROWSER_SHUTDOWN = 4, BROWSER_UNLOADED = 7 };
+static uint32_t g_browser_cb, g_browser_event, g_browser_error_cb;
+static int g_browser_failed, g_browser_accepted;
+
+static int browser_show_agreement(uint32_t address)
+{
+    static const char legacy_url[] = "http://projectaces-newtitle.bngames.net/project_events_eula/";
+    if (!address || address >= g_size) return 0;
+    const char* guest_url = (const char*)g_base + address;
+    size_t available = g_size - address < 2048 ? (size_t)(g_size - address) : 2048;
+    if (!memchr(guest_url, 0, available) || strncmp(guest_url, legacy_url, sizeof(legacy_url) - 1))
+        return 0;
+
+    const char* url = config_get("GameServer", "EulaUrl");
+    if (!url) url = guest_url;
+    wchar_t wide_url[2048];
+    if ((strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, wide_url, ARRAYSIZE(wide_url))) {
+        fprintf(stderr, "[HTTP] [GameServer] EulaUrl must be an HTTP or HTTPS URL.\n");
+        g_browser_failed = 1;
+    } else {
+        const wchar_t* title = L"ACE COMBAT INFINITY";
+        int choice = MessageBoxW(NULL, L"Open the agreement in your web browser?",
+                                 title, MB_OKCANCEL | MB_ICONINFORMATION);
+        if (choice != IDOK ||
+            (INT_PTR)ShellExecuteW(NULL, L"open", wide_url, NULL, NULL, SW_SHOWNORMAL) <= 32) {
+            g_browser_failed = 1;
+        } else {
+            g_browser_accepted = MessageBoxW(NULL,
+                L"After reviewing the agreement in your browser, do you accept it and want to sign in?",
+                title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES;
+            g_browser_failed = !g_browser_accepted;
+        }
+    }
+    g_browser_event = BROWSER_UNLOADED;
+    return 1;
+}
 static int g_netstart_phase;
 static DWORD g_netstart_t0;
 static uint32_t g_netstart_result;
@@ -3592,6 +3631,109 @@ static void m2_queue(const char* name, uint32_t optp, uint32_t reqid_out,
 static int g_np_ticket_fire;
 enum { NP_TICKET_SZ = 256 };
 
+enum { NP_STORAGE_DATA_NOT_FOUND = 0x8002a44au };
+static struct { uint32_t id, result; } g_tus_transactions[32];
+static uint32_t g_tus_next_id = 2;
+
+static uint32_t tus_create_transaction(void)
+{
+    uint32_t id = 0;
+    EnterCriticalSection(&g_lock);
+    for (unsigned i = 0; i < ARRAYSIZE(g_tus_transactions); i++) {
+        if (!g_tus_transactions[i].id) {
+            id = g_tus_next_id++;
+            g_tus_transactions[i].id = id;
+            g_tus_transactions[i].result = 0;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    return id ? id : 0x8002a107u;
+}
+
+static int tus_update(uint32_t id, uint32_t* result, int missing, int destroy)
+{
+    int found = 0;
+    EnterCriticalSection(&g_lock);
+    for (unsigned i = 0; i < ARRAYSIZE(g_tus_transactions); i++) {
+        if (id && g_tus_transactions[i].id == id) {
+            if (result) *result = g_tus_transactions[i].result;
+            else g_tus_transactions[i].result = missing ? NP_STORAGE_DATA_NOT_FOUND : 0;
+            if (destroy) g_tus_transactions[i].id = 0;
+            found = 1;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    return found;
+}
+
+static uint32_t tss_read(PPUContext* ctx)
+{
+    enum { INVALID_ARGUMENT = 0x8002a104u, READ_FAILED = 0x8002a10bu };
+    int32_t slot = (int32_t)R(4);
+    uint32_t status = (uint32_t)R(5), data = (uint32_t)R(7), capacity = (uint32_t)R(8);
+    uint32_t option = (uint32_t)R(9);
+    if (slot < 0 || !status || R(6) != 16 || (uint64_t)status + 16 > g_size ||
+        (capacity && (!data || (uint64_t)data + capacity > g_size))) return INVALID_ARGUMENT;
+    uint32_t offset_ptr = 0, end_ptr = 0;
+    if (option) {
+        if ((uint64_t)option + 16 > g_size || PPU_LW(g_base, option) != 16) return INVALID_ARGUMENT;
+        offset_ptr = PPU_LW(g_base, option + 4);
+        end_ptr = PPU_LW(g_base, option + 8);
+        if ((offset_ptr && (uint64_t)offset_ptr + 8 > g_size) ||
+            (end_ptr && (uint64_t)end_ptr + 8 > g_size)) return INVALID_ARGUMENT;
+    }
+    uint64_t offset = offset_ptr ? PPU_LD(g_base, offset_ptr) : 0;
+    uint64_t last_byte = end_ptr ? PPU_LD(g_base, end_ptr) : UINT64_MAX;
+
+    wchar_t path[32768];
+    const char* configured = config_get("Game", "TssDir");
+    if (configured) {
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, configured, -1, path, ARRAYSIZE(path)))
+            return INVALID_ARGUMENT;
+    } else {
+        DWORD length = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
+        if (!length || length >= ARRAYSIZE(path)) return READ_FAILED;
+        wchar_t* name = wcsrchr(path, L'\\');
+        if (!name || wcscpy_s(name + 1, ARRAYSIZE(path) - (name + 1 - path), L"game\\tss"))
+            return READ_FAILED;
+    }
+    size_t length = wcslen(path);
+    if (swprintf_s(path + length, ARRAYSIZE(path) - length, L"\\NPWR04428_00-%d.tss", slot) < 0)
+        return INVALID_ARGUMENT;
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "[TSS] Could not open slot %d (Windows error %lu).\n", slot, GetLastError());
+        return NP_STORAGE_DATA_NOT_FOUND;
+    }
+    LARGE_INTEGER file_size;
+    FILETIME modified;
+    if (!GetFileSizeEx(file, &file_size) || file_size.QuadPart > UINT32_MAX ||
+        !GetFileTime(file, NULL, NULL, &modified)) {
+        CloseHandle(file);
+        return READ_FAILED;
+    }
+    uint64_t total = (uint64_t)file_size.QuadPart;
+    uint64_t end = last_byte < total ? last_byte + 1 : total;
+    if (offset > end) offset = end;
+    uint64_t available = end - offset;
+    DWORD count = capacity < available ? capacity : (DWORD)available, got = 0;
+    LARGE_INTEGER position = {.QuadPart = (LONGLONG)offset};
+    int ok = !count || (SetFilePointerEx(file, position, NULL, FILE_BEGIN) &&
+                        ReadFile(file, g_base + data, count, &got, NULL) && got == count);
+    CloseHandle(file);
+    if (!ok) return READ_FAILED;
+
+    uint64_t tick = ((uint64_t)modified.dwHighDateTime << 32) | modified.dwLowDateTime;
+    PPU_STD(g_base, status, tick / 10 + 50491123200000000ull);
+    PPU_STW(g_base, status + 8, offset != 0 || end != total || (data && got < available));
+    PPU_STW(g_base, status + 12, (uint32_t)total);
+    fprintf(stderr, "[TSS] Slot %d: %llu bytes available, %lu read.\n",
+            slot, (unsigned long long)total, got);
+    return got;
+}
+
 static char g_http_path[160];
 static char g_http_resp[8192];
 static uint32_t g_http_resp_len, g_http_resp_off;
@@ -3607,10 +3749,8 @@ static void sysutil_push(uint64_t status, uint64_t param){
     if(g_suevt_n<16){ g_suevt[g_suevt_n][0]=status; g_suevt[g_suevt_n][1]=param; g_suevt_n++; }
     LeaveCriticalSection(&g_lock);
 }
-static uint64_t sysutil_call_guest7(uint32_t opd, uint64_t a, uint64_t b, uint64_t c3,
-                                    uint64_t d, uint64_t e, uint64_t f6, uint64_t g7){
-    if(!opd) return 0;
-    uint32_t code=PPU_LW(g_base,opd), toc=PPU_LW(g_base,opd+4);
+static uint64_t sysutil_call_guest_code(uint32_t code, uint32_t toc, uint64_t a, uint64_t b, uint64_t c3,
+                                       uint64_t d, uint64_t e, uint64_t f6, uint64_t g7){
     if(!code) return 0;
     PPUContext* c=(PPUContext*)calloc(1,sizeof(PPUContext));
     static __declspec(thread) uint32_t stk;
@@ -3619,6 +3759,11 @@ static uint64_t sysutil_call_guest7(uint32_t opd, uint64_t a, uint64_t b, uint64
     c->r[8]=f6; c->r[9]=g7;
     PPCFunc f=ppu_lookup(code); if(f) f(c,g_base);
     uint64_t rv=c->r[3]; free(c); return rv;
+}
+static uint64_t sysutil_call_guest7(uint32_t opd, uint64_t a, uint64_t b, uint64_t c3,
+                                    uint64_t d, uint64_t e, uint64_t f6, uint64_t g7){
+    if(!opd) return 0;
+    return sysutil_call_guest_code(PPU_LW(g_base,opd),PPU_LW(g_base,opd+4),a,b,c3,d,e,f6,g7);
 }
 static uint64_t sysutil_call_guest5(uint32_t opd, uint64_t a, uint64_t b, uint64_t c3,
                                     uint64_t d, uint64_t e){
@@ -4040,6 +4185,23 @@ static int misc_hle(const char* name, PPUContext* ctx){
         fprintf(stderr,"[SYSUTIL] cb slot %u = opd 0x%x arg 0x%x\n",s,g_sucb[s],g_suarg[s]);
         R(3)=0; return 1; }
     if (IS("cellSysutilUnregisterCallback")){ g_sucb[(uint32_t)R(3)&3]=0; R(3)=0; return 1; }
+    if (IS("cellWebBrowserEstimate2")) {
+        uint32_t out=(uint32_t)R(4);
+        if (out && (uint64_t)out+4<=g_size) PPU_STW(g_base,out,1024*1024);
+        R(3)=0; return 1;
+    }
+    if (IS("cellWebBrowserInitialize")) {
+        g_browser_cb=(uint32_t)R(3);
+        g_browser_event=BROWSER_INITIALIZED;
+        R(3)=0; return 1;
+    }
+    if (IS("cellWebBrowserConfigSetErrorHook2")) {
+        g_browser_error_cb=(uint32_t)R(4);
+        R(3)=0; return 1;
+    }
+    if (IS("cellWebBrowserCreate2") && config_get("GameServer", "Url") &&
+        browser_show_agreement((uint32_t)R(4))) { R(3)=0; return 1; }
+    if (IS("cellWebBrowserShutdown")) { g_browser_event=BROWSER_SHUTDOWN; R(3)=0; return 1; }
     if (IS("cellSysutilCheckCallback")){
         if(g_netstart_phase==1){ sysutil_push(0x0801,0); g_netstart_phase=2; g_netstart_t0=GetTickCount(); }
         else if(g_netstart_phase==2){
@@ -4070,6 +4232,21 @@ static int misc_hle(const char* name, PPUContext* ctx){
         }
         if(g_np_cb_fire){ g_np_cb_fire=0;
             if(g_np_cb) sysutil_call_guest(g_np_cb,(uint64_t)(uint32_t)g_np_status,0,g_np_arg); }
+        if(g_browser_event){
+            uint32_t event=g_browser_event;
+            g_browser_event=0;
+            if(g_browser_accepted){
+                g_browser_accepted=0;
+                /* Use NPUB31347's native AcceptEULA handler after the Windows prompt. */
+                if(g_browser_cb && PPU_LW(g_base,g_browser_cb)==0x1ac58cu)
+                    sysutil_call_guest_code(0xa8b68u,PPU_LW(g_base,g_browser_cb+4),0,0,0,0,0,0,0);
+            }
+            if(g_browser_failed){
+                g_browser_failed=0;
+                if(g_browser_error_cb) sysutil_call_guest(g_browser_error_cb,1,0,0);
+            }
+            if(g_browser_cb) sysutil_call_guest(g_browser_cb,event,0,0);
+        }
         if(g_m2_fire){ g_m2_fire=0;
             if(g_m2_cb){ fprintf(stderr,"[NP2] matching2 context started\n");
                 sysutil_call_guest5(g_m2_cb,1,0x6f02,11,0,g_m2_arg); } }
@@ -4153,6 +4330,10 @@ static int misc_hle(const char* name, PPUContext* ctx){
         uint32_t o=(uint32_t)R(3);
         if(o){ PPU_STW(g_base,o,1); PPU_STW(g_base,o+4,(uint32_t)-1); PPU_STW(g_base,o+8,(uint32_t)-1); PPU_STW(g_base,o+12,0); }
         R(3)=0; return 1; }
+    if (IS("sceNpManagerGetEntitlementById") && rpcn_enabled()){
+        /* RPCN's NP tickets do not carry PS Store entitlements. */
+        R(3)=0x8002aa06u; return 1;
+    }
     if (IS("sceNpManagerGetNetworkTime")){
         if(rpcn_enabled()){
             uint32_t o=(uint32_t)R(3);
@@ -4282,11 +4463,32 @@ static int misc_hle(const char* name, PPUContext* ctx){
         R(3)=0; return 1; }
     if (IS("sceNpMatching2AbortRequest")){ R(3)=0; return 1; }
 
+    if (!strncmp(name,"sceNpTus",8) && config_get("GameServer", "Url")) {
+        if (IS("sceNpTusCreateTransactionCtx")) { R(3)=tus_create_transaction(); return 1; }
+        if (IS("sceNpTusDestroyTransactionCtx")||IS("sceNpTusAbortTransaction")) {
+            R(3)=tus_update((uint32_t)R(3),NULL,0,IS("sceNpTusDestroyTransactionCtx")) ? 0 : 0x8002a1a3u;
+            return 1;
+        }
+        if (IS("sceNpTusGetData")) { R(3)=NP_STORAGE_DATA_NOT_FOUND; return 1; }
+        if (IS("sceNpTusGetDataAsync")) {
+            /* The runtime has no TUS save to load for a new player. */
+            R(3)=tus_update((uint32_t)R(3),NULL,1,0) ? 0 : 0x8002a1a3u;
+            return 1;
+        }
+        if (IS("sceNpTusPollAsync")||IS("sceNpTusWaitAsync")) {
+            uint32_t out=(uint32_t)R(4), result=0;
+            if (!out || (uint64_t)out+4>g_size) { R(3)=0x8002a104u; return 1; }
+            if (!tus_update((uint32_t)R(3),&result,0,0)) { R(3)=0x8002a1a3u; return 1; }
+            PPU_STW(g_base,out,result);
+            R(3)=0; return 1;
+        }
+    }
     if (IS("sceNpTusInit")||IS("sceNpTusTerm")||IS("sceNpTusDestroyTitleCtx")||
         IS("sceNpTusDestroyTransactionCtx")||IS("sceNpTusAbortTransaction")){ R(3)=0; return 1; }
     if (IS("sceNpTusCreateTitleCtx")){ R(3)=1; return 1; }
     if (IS("sceNpTusCreateTransactionCtx")){ R(3)=2; return 1; }
     if (IS("sceNpTssGetData")){
+        if (config_get("GameServer", "Url")) { R(3)=tss_read(ctx); return 1; }
         uint32_t st=(uint32_t)R(5), stsz=(uint32_t)R(6);
         if(st && stsz && (uint64_t)st+stsz<=g_size) memset(g_base+st,0,stsz);
         R(3)=0; return 1; }
@@ -4294,6 +4496,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
         if(R(4)) PPU_STW(g_base,(uint32_t)R(4),0);
         R(3)=0; return 1; }
 
+    if (!strncmp(name,"cellHttp",8) && game_http_hle(name,ctx,g_base,g_size)) return 1;
     if (IS("cellSslInit")||IS("cellSslEnd")||IS("cellHttpsInit")||IS("cellHttpsEnd")||
         IS("cellHttpInit")||IS("cellHttpEnd")||IS("cellHttpInitCookie")||IS("cellHttpEndCookie")){ R(3)=0; return 1; }
     if (IS("cellSslCertificateLoader")){

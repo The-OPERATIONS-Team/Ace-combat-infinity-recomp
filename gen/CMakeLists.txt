@@ -78,6 +78,7 @@ add_executable(game
   ppu_rt.c
   config.c
   rpcn.c
+  game_http.c
   spu_rt.c
   spu_interp.c
   ../rsx/rsx_core.c
@@ -359,7 +360,7 @@ set(RSX_SDL3_ROOT "C:/SDL3" CACHE PATH "SDL3 (MSVC devel) root")
 target_include_directories(game PRIVATE "$ENV{VULKAN_SDK}/Include"
   "${RSX_SDL3_ROOT}/include" "${CMAKE_CURRENT_SOURCE_DIR}/../rsx")
 target_link_libraries(game PRIVATE "$ENV{VULKAN_SDK}/Lib/vulkan-1.lib"
-  "${RSX_SDL3_ROOT}/lib/x64/SDL3.lib" user32 gdi32 ws2_32 secur32 crypt32)
+  "${RSX_SDL3_ROOT}/lib/x64/SDL3.lib" user32 gdi32 ws2_32 secur32 crypt32 winhttp shell32)
 add_custom_command(TARGET game POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RSX_SDL3_ROOT}/lib/x64/SDL3.dll" $<TARGET_FILE_DIR:game>)
 add_custom_command(TARGET game POST_BUILD

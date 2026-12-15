@@ -4,7 +4,7 @@ A static recompilation of the PS3 version of ACE COMBAT INFINITY (NPUB31347) to 
 
 The game's PowerPC and SPU code is translated to C ahead of time and compiled like any other program, so nothing is interpreted or JIT-compiled while you play. The PS3 operating system and the system libraries the game calls are reimplemented by the runtime in `gen/`. Graphics run through a Vulkan renderer that translates the PS3 GPU's command stream and shaders as the game issues them.
 
-The official servers shut down in 2018. The runtime answers the game's online calls locally and removes the fuel requirement, so the campaign can be played offline.
+The official servers shut down in 2018. By default, the runtime answers the game's online calls locally and removes the fuel requirement, so the campaign can be played offline.
 
 No game code or data is in this repository. You need your own copy of the game and you generate the recompiled sources yourself.
 
@@ -133,7 +133,25 @@ Fill in the `[RPCN]` section to use RPCN protocol 32. Leave `Host` blank for off
 | `Token` | RPCN token if the server requires one |
 | `CertSha256` | For a self-signed server, the SHA-256 fingerprint of its TLS certificate as 64 hex digits. Omit this for normal Windows certificate and host-name validation |
 
-The client reads the certificate fingerprint before sending credentials. Obtain it directly from the server operator or the server's `cert.pem`. The client keeps these settings out of the game log. During sign-in the runtime uses the RPCN account profile and network clock. Guest NP ticket requests return the bytes issued by RPCN. ACI's HTTP backend, matchmaking rooms and P2P gameplay still require their own integration.
+The client reads the certificate fingerprint before sending credentials. Obtain it directly from the server operator or the server's `cert.pem`. The client keeps these settings out of the game log. During sign-in the runtime uses the RPCN account profile and network clock. Guest NP ticket requests return the bytes issued by RPCN.
+
+### ACI game server
+
+Configure RPCN as above and run ACI-CN-Game-Server. Put its HTTP origin in `[GameServer] Url` and point `[Game] TssDir` at the folder containing your RPCS3 `NPWR04428_00-*.tss` files. The default TSS folder is `game\tss` next to the executable. For example, a game server started with `--bind-ip 127.0.0.1 --http-port 43180 --no-https` uses this configuration.
+
+```ini
+[Game]
+TssDir = D:\RPCS3\portable\tss
+
+[GameServer]
+Url = http://127.0.0.1:43180
+```
+
+The client sends the game's HTTP requests to this origin, including the RPCN-issued ticket in `/Wind/authorize`. For an HTTPS origin the certificate must be trusted by Windows. Leave both `[RPCN] Host` and `[GameServer] Url` blank to play offline.
+
+On first online sign-in, the game can ask to display its agreement. The runtime prompts before opening the page in the Windows default browser. If your server operator provides the agreement at a different address, set `[GameServer] EulaUrl` to that page. Review the agreement in the browser before answering the game's Windows dialog.
+
+The local game server integration covers startup and menu HTTP calls. Cloud saves, RPCN matchmaking rooms, and P2P gameplay remain unimplemented.
 
 ## Legal
 
