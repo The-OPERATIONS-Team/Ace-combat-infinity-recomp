@@ -16,7 +16,7 @@
 #include "config.h"
 
 enum {
-    RPCN_HEADER = 15, RPCN_PROTOCOL = 32, RPCN_BODY_MAX = 1024 * 1024,
+    RPCN_HEADER = 15, RPCN_PROTOCOL = 32, RPCN_BODY_MAX = 1024 * 1024 + 4096,
     RPCN_LOGIN = 0, RPCN_REQUEST_TICKET = 28, RPCN_GET_NETWORK_TIME = 37,
     RPCN_REPLY = 1, RPCN_NOTIFICATION = 2, RPCN_SERVER_INFO = 3,
     RPCN_IO_MS = 5000
@@ -52,6 +52,59 @@ static struct {
     int queued, pending, ready;
     int32_t result;
 } ticket;
+
+struct RpcnJob {
+    struct RpcnJob* next;
+    LONG references;
+    unsigned command;
+    size_t body_size, reply_capacity, reply_size;
+    int done, received;
+    unsigned char bytes[];
+};
+
+static RpcnJob* job_head;
+static RpcnJob* job_tail;
+
+void rpcn_job_release(RpcnJob* job)
+{
+    if (job && InterlockedDecrement(&job->references) == 0)
+        free(job);
+}
+
+RpcnJob* rpcn_submit(unsigned command, const void* body, size_t size, size_t reply_capacity)
+{
+    if (size > RPCN_BODY_MAX || reply_capacity > RPCN_BODY_MAX) return NULL;
+    RpcnJob* job = malloc(sizeof(*job) + size + reply_capacity);
+    if (!job) return NULL;
+    *job = (RpcnJob){.references = 2, .command = command,
+                    .body_size = size, .reply_capacity = reply_capacity};
+    memcpy(job->bytes, body, size);
+
+    AcquireSRWLockExclusive(&session_lock);
+    if (status != RPCN_ONLINE) {
+        ReleaseSRWLockExclusive(&session_lock);
+        free(job);
+        return NULL;
+    }
+    if (job_tail) job_tail->next = job;
+    else job_head = job;
+    job_tail = job;
+    WakeAllConditionVariable(&session_ready);
+    ReleaseSRWLockExclusive(&session_lock);
+    return job;
+}
+
+int rpcn_job_result(RpcnJob* job, int wait, const unsigned char** reply, size_t* size)
+{
+    AcquireSRWLockExclusive(&session_lock);
+    while (wait && !job->done)
+        SleepConditionVariableSRW(&session_ready, &session_lock, INFINITE, 0);
+    int done = job->done;
+    *reply = job->received ? job->bytes + job->body_size : NULL;
+    *size = job->received ? job->reply_size : 0;
+    ReleaseSRWLockExclusive(&session_lock);
+    return done;
+}
 
 static int config_string(const char* key, char* value, size_t size)
 {
@@ -508,20 +561,40 @@ static DWORD WINAPI session_main(void* unused)
         unsigned char cookie[RPCN_COOKIE_MAX];
         size_t count = 0;
         AcquireSRWLockExclusive(&session_lock);
-        if (!ticket.queued) SleepConditionVariableSRW(&session_ready, &session_lock, 1000, 0);
+        if (!ticket.queued && !job_head)
+            SleepConditionVariableSRW(&session_ready, &session_lock, 1000, 0);
         int queued = ticket.queued;
+        RpcnJob* job = NULL;
         if (queued) {
             memcpy(service, ticket.service, sizeof(service));
             count = ticket.cookie_size;
             memcpy(cookie, ticket.cookie, count);
             SecureZeroMemory(ticket.cookie, sizeof(ticket.cookie));
             ticket.queued = 0;
+        } else if (job_head) {
+            job = job_head;
+            job_head = job->next;
+            if (!job_head) job_tail = NULL;
         }
         int refresh = GetTickCount64() - clock_at_sync >= 30000;
         ReleaseSRWLockExclusive(&session_lock);
         if (queued) {
             int ok = fetch_ticket(&conn, service, cookie, count);
             SecureZeroMemory(cookie, sizeof(cookie));
+            if (!ok) break;
+        }
+        if (job) {
+            size_t reply_size = 0;
+            int ok = InterlockedCompareExchange(&job->references, 0, 0) == 1 ||
+                request(&conn, job->command, job->bytes, job->body_size,
+                        job->bytes + job->body_size, job->reply_capacity, &reply_size);
+            AcquireSRWLockExclusive(&session_lock);
+            job->received = ok && reply_size;
+            job->reply_size = reply_size;
+            job->done = 1;
+            WakeAllConditionVariable(&session_ready);
+            ReleaseSRWLockExclusive(&session_lock);
+            rpcn_job_release(job);
             if (!ok) break;
         }
         if (refresh && !sync_time(&conn)) break;
@@ -545,6 +618,14 @@ close:
     ticket.pending = ticket.queued = 0;
     ticket.size = 0;
     status = RPCN_FAILED;
+    while (job_head) {
+        RpcnJob* job = job_head;
+        job_head = job->next;
+        job->done = 1;
+        rpcn_job_release(job);
+    }
+    job_tail = NULL;
+    WakeAllConditionVariable(&session_ready);
     ReleaseSRWLockExclusive(&session_lock);
     return 0;
 }
@@ -606,7 +687,7 @@ int rpcn_request_ticket(const char* service, const void* cookie, size_t size)
         ticket.cookie_size = size;
         ticket.size = 0;
         ticket.queued = ticket.pending = 1;
-        WakeConditionVariable(&session_ready);
+        WakeAllConditionVariable(&session_ready);
     }
     ReleaseSRWLockExclusive(&session_lock);
     return accepted;

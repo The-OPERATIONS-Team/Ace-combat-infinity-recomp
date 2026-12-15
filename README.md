@@ -151,7 +151,9 @@ The client sends the game's HTTP requests to this origin, including the RPCN-iss
 
 On first online sign-in, the game can ask to display its agreement. The runtime prompts before opening the page in the Windows default browser. If your server operator provides the agreement at a different address, set `[GameServer] EulaUrl` to that page. Review the agreement in the browser before answering the game's Windows dialog.
 
-The local game server integration covers startup and menu HTTP calls. Cloud saves, RPCN matchmaking rooms, and P2P gameplay remain unimplemented.
+With both `[RPCN] Host` and `[GameServer] Url` configured, the game reads and writes cloud saves and counters through RPCN Title User Storage (TUS). Use the same RPCN server and account to resume progress on another installation. An empty slot starts a new save. An RPCN or storage error is reported to the game.
+
+The local game server integration covers startup and menu HTTP calls. RPCN matchmaking rooms and P2P gameplay remain unimplemented.
 
 ## Legal
 

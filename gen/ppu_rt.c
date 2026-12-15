@@ -9,6 +9,7 @@
 #include "mtrace.h"
 #include "rpcn.h"
 #include "game_http.h"
+#include "game_tus.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3631,46 +3632,10 @@ static void m2_queue(const char* name, uint32_t optp, uint32_t reqid_out,
 static int g_np_ticket_fire;
 enum { NP_TICKET_SZ = 256 };
 
-enum { NP_STORAGE_DATA_NOT_FOUND = 0x8002a44au };
-static struct { uint32_t id, result; } g_tus_transactions[32];
-static uint32_t g_tus_next_id = 2;
-
-static uint32_t tus_create_transaction(void)
-{
-    uint32_t id = 0;
-    EnterCriticalSection(&g_lock);
-    for (unsigned i = 0; i < ARRAYSIZE(g_tus_transactions); i++) {
-        if (!g_tus_transactions[i].id) {
-            id = g_tus_next_id++;
-            g_tus_transactions[i].id = id;
-            g_tus_transactions[i].result = 0;
-            break;
-        }
-    }
-    LeaveCriticalSection(&g_lock);
-    return id ? id : 0x8002a107u;
-}
-
-static int tus_update(uint32_t id, uint32_t* result, int missing, int destroy)
-{
-    int found = 0;
-    EnterCriticalSection(&g_lock);
-    for (unsigned i = 0; i < ARRAYSIZE(g_tus_transactions); i++) {
-        if (id && g_tus_transactions[i].id == id) {
-            if (result) *result = g_tus_transactions[i].result;
-            else g_tus_transactions[i].result = missing ? NP_STORAGE_DATA_NOT_FOUND : 0;
-            if (destroy) g_tus_transactions[i].id = 0;
-            found = 1;
-            break;
-        }
-    }
-    LeaveCriticalSection(&g_lock);
-    return found;
-}
-
 static uint32_t tss_read(PPUContext* ctx)
 {
-    enum { INVALID_ARGUMENT = 0x8002a104u, READ_FAILED = 0x8002a10bu };
+    enum { INVALID_ARGUMENT = 0x8002a104u, READ_FAILED = 0x8002a10bu,
+           DATA_NOT_FOUND = 0x8002a44au };
     int32_t slot = (int32_t)R(4);
     uint32_t status = (uint32_t)R(5), data = (uint32_t)R(7), capacity = (uint32_t)R(8);
     uint32_t option = (uint32_t)R(9);
@@ -3705,7 +3670,7 @@ static uint32_t tss_read(PPUContext* ctx)
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) {
         fprintf(stderr, "[TSS] Could not open slot %d (Windows error %lu).\n", slot, GetLastError());
-        return NP_STORAGE_DATA_NOT_FOUND;
+        return DATA_NOT_FOUND;
     }
     LARGE_INTEGER file_size;
     FILETIME modified;
@@ -4463,26 +4428,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
         R(3)=0; return 1; }
     if (IS("sceNpMatching2AbortRequest")){ R(3)=0; return 1; }
 
-    if (!strncmp(name,"sceNpTus",8) && config_get("GameServer", "Url")) {
-        if (IS("sceNpTusCreateTransactionCtx")) { R(3)=tus_create_transaction(); return 1; }
-        if (IS("sceNpTusDestroyTransactionCtx")||IS("sceNpTusAbortTransaction")) {
-            R(3)=tus_update((uint32_t)R(3),NULL,0,IS("sceNpTusDestroyTransactionCtx")) ? 0 : 0x8002a1a3u;
-            return 1;
-        }
-        if (IS("sceNpTusGetData")) { R(3)=NP_STORAGE_DATA_NOT_FOUND; return 1; }
-        if (IS("sceNpTusGetDataAsync")) {
-            /* The runtime has no TUS save to load for a new player. */
-            R(3)=tus_update((uint32_t)R(3),NULL,1,0) ? 0 : 0x8002a1a3u;
-            return 1;
-        }
-        if (IS("sceNpTusPollAsync")||IS("sceNpTusWaitAsync")) {
-            uint32_t out=(uint32_t)R(4), result=0;
-            if (!out || (uint64_t)out+4>g_size) { R(3)=0x8002a104u; return 1; }
-            if (!tus_update((uint32_t)R(3),&result,0,0)) { R(3)=0x8002a1a3u; return 1; }
-            PPU_STW(g_base,out,result);
-            R(3)=0; return 1;
-        }
-    }
+    if (!strncmp(name,"sceNpTus",8) && game_tus_hle(name,ctx,g_base,g_size)) return 1;
     if (IS("sceNpTusInit")||IS("sceNpTusTerm")||IS("sceNpTusDestroyTitleCtx")||
         IS("sceNpTusDestroyTransactionCtx")||IS("sceNpTusAbortTransaction")){ R(3)=0; return 1; }
     if (IS("sceNpTusCreateTitleCtx")){ R(3)=1; return 1; }

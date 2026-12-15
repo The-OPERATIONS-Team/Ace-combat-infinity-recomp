@@ -79,6 +79,7 @@ add_executable(game
   config.c
   rpcn.c
   game_http.c
+  game_tus.c
   spu_rt.c
   spu_interp.c
   ../rsx/rsx_core.c

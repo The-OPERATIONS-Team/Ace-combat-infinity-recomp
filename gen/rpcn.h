@@ -23,4 +23,9 @@ int rpcn_request_ticket(const char* service, const void* cookie, size_t size);
 int rpcn_ticket_result(int32_t* result);
 uint32_t rpcn_get_ticket(void* data, uint32_t capacity);
 
+typedef struct RpcnJob RpcnJob;
+RpcnJob* rpcn_submit(unsigned command, const void* body, size_t size, size_t reply_capacity);
+int rpcn_job_result(RpcnJob* job, int wait, const unsigned char** reply, size_t* size);
+void rpcn_job_release(RpcnJob* job);
+
 #endif
