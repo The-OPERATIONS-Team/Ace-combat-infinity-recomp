@@ -225,8 +225,19 @@ int rsxvk_init(void){
     }
     if(best<0){ fprintf(stderr,"[RSXVK] no graphics+present queue\n"); return 0; }
     g_pdev=pds[best];
-    { VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(g_pdev,&pp);
-      fprintf(stderr,"[RSXVK] device: %s\n",pp.deviceName); }
+    VkPhysicalDeviceProperties device_properties;
+    vkGetPhysicalDeviceProperties(g_pdev,&device_properties);
+    fprintf(stderr,"[RSXVK] device: %s\n",device_properties.deviceName);
+    VkPhysicalDeviceFeatures supported_features;
+    vkGetPhysicalDeviceFeatures(g_pdev,&supported_features);
+    VkPhysicalDeviceFeatures enabled_features={0};
+    /* RSX point sprites use shader-written sizes greater than one pixel. */
+    enabled_features.largePoints=supported_features.largePoints;
+    fprintf(stderr,"[RSXVK] largePoints supported=%u enabled=%u range=(%g,%g) step=%g\n",
+            supported_features.largePoints,enabled_features.largePoints,
+            device_properties.limits.pointSizeRange[0],
+            device_properties.limits.pointSizeRange[1],
+            device_properties.limits.pointSizeGranularity);
 
     float prio=1.0f;
     VkDeviceQueueCreateInfo qci={ .sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -247,6 +258,7 @@ int rsxvk_init(void){
                        "MIRROR_ONCE wrap modes degrade to clamp\n");
     VkDeviceCreateInfo dci={ .sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount=1, .pQueueCreateInfos=&qci,
+        .pEnabledFeatures=&enabled_features,
         .enabledExtensionCount=ndevext, .ppEnabledExtensionNames=devext };
     VKCHK(vkCreateDevice(g_pdev,&dci,NULL,&g_dev));
     vkGetDeviceQueue(g_dev,g_qfam,0,&g_q);

@@ -1157,13 +1157,41 @@ static void attr_layout(uint32_t a, VkFormat* fmt, uint32_t* stride, int* native
     }
 }
 
+static int terrain_grid_axis(uint32_t dimension){
+    if(dimension<3) return 0;
+    uint32_t intervals=dimension-1;
+    return (intervals&(intervals-1))==0;
+}
+
+static uint32_t vtex_half_texel_mask(void){
+    static int enabled=-1;
+    if(enabled<0) enabled=config_advanced("PS3_RSX_TXLHALF")?1:0;
+    if(!enabled) return 0;
+
+    /* OEL's terrain displacement maps are X32F grids with 2^n+1 samples.
+       Billboard/point-sprite data uses X32Y32Z32W32 (0x9b), including the
+       64x64 tree lookup pages, and must retain the original coordinates. */
+    uint32_t mask=0;
+    for(uint32_t unit=0;unit<4;unit++){
+        const RsxTexture* texture=&g_rsx.vtex[unit];
+        uint32_t format=((texture->format>>8)&0xff)&0x9f;
+        uint32_t width=(texture->image_rect>>16)&0xffff;
+        uint32_t height=texture->image_rect&0xffff;
+        if(format==0x9c&&terrain_grid_axis(width)&&terrain_grid_axis(height))
+            mask|=1u<<unit;
+    }
+    return mask;
+}
+
 static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf* rt,
                            uint32_t* out_used_attrs, uint32_t* out_tex_used,
                            uint32_t* out_vtex_used, uint32_t* out_nconst){
     DP_T0(t_key);
     int isf=rt->isf;
     float scale_x=(float)rt->gpu_w/rt->w, scale_y=(float)rt->gpu_h/rt->h;
+    uint32_t vtex_half_mask=vtex_half_texel_mask();
     uint64_t h=0xcbf29ce484222325ull ^ (isf?0x5aa5ull:0);
+    h=hash_u32s(&vtex_half_mask,1,h);
     if(scale_x!=1.0f||scale_y!=1.0f){
         uint32_t scale_key[2]={f2u(scale_x),f2u(scale_y)};
         h=hash_u32s(scale_key,2,h);
@@ -1253,7 +1281,8 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
     FpMeta meta;
     int nfs=fp_translate(&fps,fs_spv,262144,&meta);
     if(!nfs){ static int wn2; if(wn2++<16) fprintf(stderr,"[RSXD] fp_translate failed\n"); return VK_NULL_HANDLE; }
-    VpProgram vp={.instr=(const uint32_t(*)[4])g_rsx.vp_instr,.start=start,.nconst=468};
+    VpProgram vp={.instr=(const uint32_t(*)[4])g_rsx.vp_instr,.start=start,.nconst=468,
+                  .vtex_half_mask=vtex_half_mask};
     uint32_t used=0, outs=0, vtexu=0;
     int nvs=vp_translate(&vp,vs_spv,262144,&used,&outs,&vtexu);
     if(!nvs){ static int wn; if(wn++<16) fprintf(stderr,"[RSXD] vp_translate failed\n"); return VK_NULL_HANDLE; }
@@ -2286,6 +2315,29 @@ void rsxd_end(void){
                     (g_rsx.point_sprite>>1)&3,(g_rsx.point_sprite>>8)&0x3ff,
                     g_rsx.point_size_u32,g_rsx.point_params_en,
                     g_rsx.vp_out_mask,(g_rsx.vp_out_mask>>5)&1,rt->ea); }
+        { static int pdiag=-1; static int pcount;
+          if(pdiag<0) pdiag=config_advanced("RSX_POINTDBG")?1:0;
+          if(pdiag&&pcount<8){
+              pcount++;
+              fprintf(stderr,"[POINTDBG] draw=%d rt=0x%x vp_start=%u "
+                      "vp_scale=(%g,%g,%g,%g) vp_offset=(%g,%g,%g,%g)\n",
+                      pcount,rt->ea,g_rsx.vp_start,
+                      g_rsx.vp_scale[0],g_rsx.vp_scale[1],g_rsx.vp_scale[2],g_rsx.vp_scale[3],
+                      g_rsx.vp_offset[0],g_rsx.vp_offset[1],g_rsx.vp_offset[2],g_rsx.vp_offset[3]);
+              static const int ci[]={80,84,88,92,96,100,104,105,106,107,108,109,110,111,
+                                     129,130,216,218,219,220,221,464,465,466,467};
+              for(unsigned k=0;k<sizeof ci/sizeof*ci;k++)
+                  fprintf(stderr,"[POINTDBG] c[%d]=(%g,%g,%g,%g) age=%u\n",ci[k],
+                          g_rsx.vp_const[ci[k]][0],g_rsx.vp_const[ci[k]][1],
+                          g_rsx.vp_const[ci[k]][2],g_rsx.vp_const[ci[k]][3],
+                          g_rsx.draw_serial-g_rsx.vp_const_stamp[ci[k]]);
+              for(uint32_t a2=0;a2<16;a2++) if(g_rsx.vtx[a2].format){
+                  float vv[4]; staged_vertex(a2,0,vv);
+                  fprintf(stderr,"[POINTDBG] a%u fmt=0x%08x v0=(%g,%g,%g,%g)\n",
+                          a2,g_rsx.vtx[a2].format,vv[0],vv[1],vv[2],vv[3]);
+              }
+          }
+        }
     }
     uint32_t used=0, texu=0, vtexu=0, nfpc=0;
     VkPipeline pipe=pipe_get(prim,0,rt,&used,&texu,&vtexu,&nfpc);

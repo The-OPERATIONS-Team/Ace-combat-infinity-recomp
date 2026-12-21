@@ -274,7 +274,7 @@ int vp_translate(const VpProgram* p, uint32_t* out, int cap,
     c->p_uni_v4=spvm_ptr(m,SpvSCUniform,m->t_vf[4]);
     uint32_t t_v2i=0;
     if(vtex){
-        if(config_advanced("PS3_RSX_TXLHALF")){
+        if(vtex & p->vtex_half_mask){
             spvm_cap(m,SpvCapImageQuery);
             t_v2i=spvm_id(m);
             uint32_t ar[]={t_v2i,m->t_i32,2};
@@ -462,7 +462,7 @@ int vp_translate(const VpProgram* p, uint32_t* out, int cap,
                 uint32_t lod=spvb_extract(m,m->t_f32,coord,3);
                 uint32_t c2=spvm_id(m);
                 { uint32_t ar[]={m->t_vf[2],c2,cx,cy}; spvm_b(m,SpvOpCompositeConstruct,ar,4); }
-                if(t_v2i){
+                if(t_v2i&&(p->vtex_half_mask&(1u<<u2))){
                     uint32_t im=spvm_id(m);
                     { uint32_t a2[]={c->t_img,im,img}; spvm_b(m,SpvOpImage,a2,3); }
                     uint32_t szi=spvm_id(m);

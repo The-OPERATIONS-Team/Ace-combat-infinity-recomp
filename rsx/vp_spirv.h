@@ -5,6 +5,7 @@ typedef struct {
     const uint32_t (*instr)[4];
     uint32_t start;
     uint32_t nconst;
+    uint32_t vtex_half_mask;
 } VpProgram;
 
 int vp_translate(const VpProgram* p, uint32_t* out, int cap,
