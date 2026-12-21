@@ -11,7 +11,7 @@ No game code or data is in this repository. You need your own copy of the game a
 ## Status
 
 - The campaign boots, plays and moves between missions.
-- Renders at the game's native 1280x720. There is no resolution scaling yet.
+- Renders at the game's native resolution by default, with optional internal resolution scaling.
 - Shaders are converted the first time they are used, so expect small hitches in new scenes.
 - Progress is not saved between sessions yet.
 - Multiplayer modes don't work.
@@ -115,9 +115,15 @@ A few settings in `config.ini`:
 | `[Audio] Volume` | Master volume, default `1.0` |
 | `[Input] GamepadForegroundOnly` | `1` requires window focus for gamepads and is the default. `0` allows gamepads to work in the background. Keyboard input always requires focus |
 | `[Video] Present` | `fifo` waits for your monitor's vsync. The default is `mailbox` when the driver offers it |
+| `[Video] RenderScale` | Internal GPU rendering multiplier from `1.0` to `3.0`. The default is `1.0`. `1.5` renders a 1280×720 target at 1920×1080, and `2.0` renders it at 2560×1440 |
+| `[Video] FrameRateLimit` | Rendered frames per second, from `30` to `240`. Defaults to `30`, which uses the original pacing |
 | `[Advanced] PROF` | Set to `1` to enable the profiler. F7 starts and stops a recording in `out/` |
 
 Put other runtime and replay diagnostic settings under `[Advanced]`. Use their previous names without the `PS3_` prefix, for example `RSXTRACE = 1`. For switches enabled by the presence of a value, leave the value blank to disable them. Put comments on separate lines.
+
+Restart the game after changing `RenderScale`. The multiplier applies to GPU render targets in RSX local memory. SPU MLAA and CPU-visible buffers use the game's original dimensions and pitch. The resizable window displays the rendered frame at its current size.
+
+Set `FrameRateLimit = 60` under `[Video]` and restart to allow up to 60 rendered frames per second. The game continues to measure simulation time in real seconds. Frame-based menu animation uses the original 30 FPS timing. The achieved rate depends on the scene, hardware, and Vulkan presentation mode.
 
 F8 writes a full state snapshot to `out/` and F9 starts or stops a gameplay capture that `rsxreplay` can play back. Both are for debugging.
 
@@ -158,6 +164,12 @@ The runtime automatically completes the agreement step whenever the game request
 With both `[RPCN] Host` and `[GameServer] Url` configured, the game reads and writes cloud saves and counters through RPCN Title User Storage (TUS). Use the same RPCN server and account to resume progress on another installation. An empty slot starts a new save. An RPCN or storage error is reported to the game.
 
 The local game server integration covers startup and menu HTTP calls. With RPCN enabled, the runtime uses its Matching2 server and world lists, filtered room searches, and room creation, join, and leave requests. Configure the title's world in the RPCN server configuration. The local ACI-CN-RPCN fixture uses server 1 and world 65537 for `NPWR04428_00`.
+
+### Slot 15 TSS overlay
+
+Put the File Tools output `NPWR04428_00-15.tss` in `[Game] TssDir` or the default `game\tss` directory alongside the existing TSS files. The recompiled NPUB31347 02.11 build mounts it at startup, including offline play. The game resolves duplicate FHM roots by date and its existing source priority rules.
+
+On the North American region (index 0), the observed online mount order was `15 -> 0 -> 5 -> 6`. The game read the slot 15 payload once. In both offline and online startup, the first lookups of `DEC73B58` and `375BA2DC` selected the slot 15 roots dated `2016010201`. The same lookups selected the original PAC roots dated `2016010101` when the overlay was absent.
 
 ### Peer networking
 

@@ -11,6 +11,7 @@ typedef struct {
     uint8_t shadow_linear[16];
     uint8_t tex_type[16];
     uint32_t point_sprite;
+    float raster_scale_x, raster_scale_y;
 } FpProgramSrc;
 enum { FP_TEX_2D=0, FP_TEX_3D=1, FP_TEX_CUBE=2 };
 

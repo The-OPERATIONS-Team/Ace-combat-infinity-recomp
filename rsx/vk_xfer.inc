@@ -77,6 +77,17 @@ static void surf_dst_done(Surf* ds){
     ds->inited=1; ds->layout=0;
 }
 
+static void image_blit(VkImage src, VkRect2D sr, VkImage dst, VkRect2D dr){
+    VkImageBlit region={.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
+        .srcOffsets={{sr.offset.x,sr.offset.y,0},
+                     {sr.offset.x+(int32_t)sr.extent.width,sr.offset.y+(int32_t)sr.extent.height,1}},
+        .dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
+        .dstOffsets={{dr.offset.x,dr.offset.y,0},
+                     {dr.offset.x+(int32_t)dr.extent.width,dr.offset.y+(int32_t)dr.extent.height,1}}};
+    vkCmdBlitImage(g_cmd,src,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        dst,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region,VK_FILTER_LINEAR);
+}
+
 static void rsxd_m2m_inner(void){
     uint32_t sloc=dma_loc(g_rsx.m2m.dma_in), dloc=dma_loc(g_rsx.m2m.dma_out);
     uint32_t sea=resolve(g_rsx.m2m.off_in,sloc), dea=resolve(g_rsx.m2m.off_out,dloc);
@@ -99,12 +110,17 @@ static void rsxd_m2m_inner(void){
                 if(ds&&ds!=ss&&ds->isf==ss->isf){
                     surf_to_layout(ss,2);
                     surf_to_dst(ds);
-                    VkImageCopy ic={.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
-                        .srcOffset={(int32_t)sx,(int32_t)sy,0},
-                        .dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
-                        .extent={w,h,1}};
-                    vkCmdCopyImage(g_cmd,ss->img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        ds->img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&ic);
+                    VkRect2D sr=surf_rect(ss,sx,sy,w,h), dr=surf_rect(ds,0,0,w,h);
+                    if(sr.extent.width==dr.extent.width&&sr.extent.height==dr.extent.height){
+                        VkImageCopy ic={.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
+                            .srcOffset={sr.offset.x,sr.offset.y,0},
+                            .dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
+                            .extent={sr.extent.width,sr.extent.height,1}};
+                        vkCmdCopyImage(g_cmd,ss->img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            ds->img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&ic);
+                    } else {
+                        image_blit(ss->img,sr,ds->img,dr);
+                    }
                     surf_dst_done(ds);
                     { static long mn; if(++mn<=24)
                         fprintf(stderr,"[RSXD] m2m GPU 0x%x+0x%x -> 0x%x %ux%u\n",
@@ -134,8 +150,42 @@ static Surf* surf_exact(uint32_t ea, uint32_t w, uint32_t h){
     return 0;
 }
 
+/* Every batch that uses this image waits before returning bytes to the guest. */
+static VkImage wb_resolve_image(uint32_t w, uint32_t h){
+    static VkImage img;
+    static VkDeviceMemory mem;
+    static uint32_t width,height;
+    if(!w||!h) return VK_NULL_HANDLE;
+    if(img&&width>=w&&height>=h) return img;
+    vkDestroyImage(g_dev,img,NULL);
+    vkFreeMemory(g_dev,mem,NULL);
+    img=VK_NULL_HANDLE;
+    mem=VK_NULL_HANDLE;
+    if(!make_img(w,h,VK_FORMAT_B8G8R8A8_UNORM,VK_IMAGE_USAGE_TRANSFER_SRC_BIT|
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT,VK_IMAGE_ASPECT_COLOR_BIT,&img,&mem,NULL)){
+        vkDestroyImage(g_dev,img,NULL);
+        vkFreeMemory(g_dev,mem,NULL);
+        img=VK_NULL_HANDLE;
+        mem=VK_NULL_HANDLE;
+        return VK_NULL_HANDLE;
+    }
+    width=w; height=h;
+    return img;
+}
+
 static void wb_flush(void){
     if(!g_nwb) return;
+    uint32_t resolve_w=0, resolve_h=0;
+    if(g_render_scale>1.0f){
+        for(int i=0;i<g_nwb;i++){
+            const Writeback* w=&g_wb[i];
+            Surf* s=surf_exact(w->sea,w->sw,w->sh);
+            if(!s||s->isf||(s->w==s->gpu_w&&s->h==s->gpu_h)) continue;
+            if(w->ow>resolve_w) resolve_w=w->ow;
+            if(w->oh>resolve_h) resolve_h=w->oh;
+        }
+    }
+    VkImage native=wb_resolve_image(resolve_w,resolve_h);
     uint32_t off=g_toff;
     rp_end(); cmd_begin();
     int n=0;
@@ -155,7 +205,26 @@ static void wb_flush(void){
             .imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
             .imageOffset={(int32_t)w->ox,(int32_t)w->oy,0},
             .imageExtent={w->ow,w->oh,1}};
-        vkCmdCopyImageToBuffer(g_cmd,s->img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VkImage source=s->img;
+        if(s->w!=s->gpu_w||s->h!=s->gpu_h){
+            if(!native){
+                static int warned;
+                if(!warned++) fprintf(stderr,"[RSXD] unable to resolve a scaled surface for writeback\n");
+                continue;
+            }
+            VkRect2D sr=surf_rect(s,w->ox,w->oy,w->ow,w->oh);
+            VkRect2D dr={{0,0},{w->ow,w->oh}};
+            img_barrier1(native,VK_IMAGE_ASPECT_COLOR_BIT,1,1,
+                         VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+            image_blit(s->img,sr,native,dr);
+            img_barrier1(native,VK_IMAGE_ASPECT_COLOR_BIT,1,1,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+            source=native;
+            bc.imageOffset=(VkOffset3D){0,0,0};
+        }
+        vkCmdCopyImageToBuffer(g_cmd,source,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             g_tbuf,1,&bc);
         offs[i]=off; off+=need; n++;
     }
@@ -217,14 +286,7 @@ static void rsxd_blit_inner(void){
     if(!sw||!sh) return;
     surf_to_layout(ss,2);
     surf_to_dst(ds);
-    VkImageBlit ib={.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
-        .srcOffsets={{(int32_t)sx,(int32_t)sy,0},
-                     {(int32_t)(sx+sw),(int32_t)(sy+sh),1}},
-        .dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
-        .dstOffsets={{(int32_t)ox,(int32_t)oy,0},
-                     {(int32_t)(ox+ow),(int32_t)(oy+oh),1}}};
-    vkCmdBlitImage(g_cmd,ss->img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        ds->img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&ib,VK_FILTER_LINEAR);
+    image_blit(ss->img,surf_rect(ss,sx,sy,sw,sh),ds->img,surf_rect(ds,ox,oy,ow,oh));
     surf_dst_done(ds);
     if(!ds->isf){
         uint32_t dpitch=(g_rsx.s2d.pitch>>16)&0xffff;

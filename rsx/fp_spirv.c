@@ -18,6 +18,7 @@ typedef struct {
     uint32_t in_var[16];
     uint32_t nopersp_attrs;
     uint32_t v_fragcoord, v_frontfacing;
+    float raster_scale_x, raster_scale_y;
     uint32_t v_pointcoord;
     uint32_t point_sprite;
     uint32_t v_out;
@@ -120,7 +121,14 @@ static void dbg_env(void){
 static uint32_t attr_load(FpCtx* c, uint32_t attr, int np){
     SpvMod* m=&c->m;
     if(attr==0){
-        return spvb_load(m,m->t_vf[4],c->v_fragcoord);
+        uint32_t frag=spvb_load(m,m->t_vf[4],c->v_fragcoord);
+        if(c->raster_scale_x!=1.0f||c->raster_scale_y!=1.0f){
+            uint32_t one=spvm_cf(m,1.0f);
+            uint32_t inv=spvb_construct4(m,spvm_cf(m,1.0f/c->raster_scale_x),
+                                          spvm_cf(m,1.0f/c->raster_scale_y),one,one);
+            frag=spvb_bin(m,SpvOpFMul,m->t_vf[4],frag,inv);
+        }
+        return frag;
     }
     if(attr==14&&c->v_frontfacing){
         uint32_t ff=spvb_load(m,m->t_bool,c->v_frontfacing);
@@ -603,6 +611,8 @@ int fp_translate(const FpProgramSrc* p, uint32_t* out, int cap, FpMeta* meta){
     spvm_init(m);
     c->p_fn_v4=spvm_ptr(m,SpvSCFunction,m->t_vf[4]);
     c->point_sprite=p->point_sprite;
+    c->raster_scale_x=p->raster_scale_x>0.0f?p->raster_scale_x:1.0f;
+    c->raster_scale_y=p->raster_scale_y>0.0f?p->raster_scale_y:1.0f;
     for(int i=0;i<16;i++){ c->remap[i]=p->remap[i]; c->shadow[i]=p->shadow[i];
                            c->shadow_lin[i]=p->shadow_linear[i];
                            c->tex_type[i]=p->tex_type[i]<3?p->tex_type[i]:0;
@@ -1017,8 +1027,13 @@ int fp_translate(const FpProgramSrc* p, uint32_t* out, int cap, FpMeta* meta){
             uint32_t sel=spvm_id(m);
             { uint32_t ar[]={m->t_f32,sel,gt,pw,spvm_cf(m,0.0f)}; spvm_b(m,SpvOpSelect,ar,5); }
             r=spvb_construct4(m,spvm_cf(m,1.0f),mx,sel,spvm_cf(m,1.0f)); break; }
-        case FP_DDX: r=spvb_un(m,SpvOpDPdx,m->t_vf[4],load_src(c,in,0)); break;
-        case FP_DDY: r=spvb_un(m,SpvOpDPdy,m->t_vf[4],load_src(c,in,0)); break;
+        case FP_DDX: case FP_DDY:{
+            int dx=in->opcode==FP_DDX;
+            float scale=dx?c->raster_scale_x:c->raster_scale_y;
+            r=spvb_un(m,dx?SpvOpDPdx:SpvOpDPdy,m->t_vf[4],load_src(c,in,0));
+            if(scale!=1.0f)
+                r=spvb_bin(m,SpvOpFMul,m->t_vf[4],r,spvb_splat4(m,spvm_cf(m,scale)));
+            break; }
         case FP_NRM:{ a=load_src(c,in,0);
             uint32_t d3=dot_h(m,a,a,3);
             uint32_t inv=spvb_ext1(m,m->t_f32,GlslInverseSqrt,d3);

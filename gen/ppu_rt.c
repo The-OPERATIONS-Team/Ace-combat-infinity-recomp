@@ -36,6 +36,8 @@ static uint32_t  g_mempool_block = 64;
 static uint32_t  g_heap = 0x1f000000u;
 static uint32_t  g_heap_hi;
 static CRITICAL_SECTION g_lock;
+static unsigned gcm_frame_rate_limit = 30;
+static unsigned gcm_read_frame_rate_limit(void);
 
 static __declspec(thread) uint64_t t_gid;
 static uint32_t g_curfn_decl_dummy;
@@ -1418,6 +1420,8 @@ static DWORD WINAPI kick_thread(LPVOID p);
 static DWORD WINAPI evfprof_dump(LPVOID p);
 static void ppu_statecap(const char* dir);
 void ppu_rt_init(uint8_t* base, uint64_t size){
+    gcm_frame_rate_limit = gcm_read_frame_rate_limit();
+    fprintf(stderr, "[GCM] Frame rate limit: %u FPS\n", gcm_frame_rate_limit);
     g_base=base; g_size=size;
     statecap_init(base,size);
     statecap_register("ppu",ppu_statecap);
@@ -2794,6 +2798,31 @@ static volatile LONG gcm_flip_buf = 0;
 static volatile LONG gcm_flip_mode = 1;
 static volatile DWORD gcm_flip_queued_t;
 
+int ppu_gcm_extended_frame_rate(void){
+    return gcm_frame_rate_limit > 30;
+}
+
+double ppu_ui_frame_step(void){
+    /* The movie and UI timers normally advance once per 30 Hz game frame.
+       The guest frame clock measures elapsed seconds independently of flips. */
+    double frames = PPU_LFD(g_base, 0xe94440 + 0x20) * 30.0;
+    if(!(frames > 0.0)) return 0.0;
+    /* Limit catch-up work after a large stall. */
+    return frames < 3.0 ? frames : 3.0;
+}
+
+static unsigned gcm_read_frame_rate_limit(void){
+    const char* value = config_get("Video", "FrameRateLimit");
+    if(!value) return 30;
+    char* end;
+    long fps = strtol(value, &end, 10);
+    if(*end || fps < 30 || fps > 240){
+        fprintf(stderr, "[GCM] FrameRateLimit must be an integer from 30 to 240. Using 30.\n");
+        return 30;
+    }
+    return (unsigned)fps;
+}
+
 void   rsxd_bench_reset(void);
 double rsxd_bench_line(char* out, size_t cap, int frames);
 
@@ -2975,6 +3004,9 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
     { const char* e = config_advanced("PS3_GCM_TICK"); if(e){ int v=atoi(e); if(v>0&&v<=16) tick_ms=(DWORD)v; } }
     LARGE_INTEGER qpf; QueryPerformanceFrequency(&qpf);
     long long vb_period = qpf.QuadPart / 60;
+    const int extended_frame_rate = ppu_gcm_extended_frame_rate();
+    const long long flip_period = (qpf.QuadPart + gcm_frame_rate_limit - 1) / gcm_frame_rate_limit;
+    long long next_flip_q = 0;
     { const char* e = config_advanced("PS3_VBLANK_MS");
       if(e){ int v=atoi(e); if(v>=4&&v<=33) vb_period = qpf.QuadPart*v/1000; } }
     long long last_vb_q; { LARGE_INTEGER q0; QueryPerformanceCounter(&q0); last_vb_q=q0.QuadPart; }
@@ -3005,7 +3037,10 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
           if(hot > 0){ hot--; SwitchToThread(); }
           else if(!wait_tmr) Sleep(tick_ms);
           else {
-              long long left_us = (last_vb_q + vb_period - qa.QuadPart) * 1000000 / qpf.QuadPart;
+              long long wake_q = last_vb_q + vb_period;
+              if(extended_frame_rate && gcm_flip_pending && next_flip_q < wake_q)
+                  wake_q = next_flip_q;
+              long long left_us = (wake_q - qa.QuadPart) * 1000000 / qpf.QuadPart;
               if(left_us <= (long long)vb_spin_us) SwitchToThread();
               else {
                   long long w = left_us - vb_spin_us;
@@ -3200,8 +3235,11 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
         }
         LARGE_INTEGER qnow; QueryPerformanceCounter(&qnow);
         int vb_now = (qnow.QuadPart - last_vb_q >= vb_period);
-        int vsync = (gcm_flip_mode == 2);
-        if((!vsync || vb_now) && InterlockedExchange(&gcm_flip_pending,0)){
+        /* The virtual VBlank cadence stays independent of host presentation. */
+        int flip_due = extended_frame_rate ? qnow.QuadPart >= next_flip_q
+                                           : gcm_flip_mode != 2 || vb_now;
+        if(flip_due && InterlockedExchange(&gcm_flip_pending,0)){
+            next_flip_q = qnow.QuadPart + flip_period;
             gcm_flip_status=0;
             DWORD tq = gcm_flip_queued_t;
             DWORD tf0 = GetTickCount();
@@ -3685,6 +3723,35 @@ static void m2_queue(const char* name, uint32_t optp, uint32_t reqid_out,
 static int g_np_ticket_fire;
 enum { NP_TICKET_SZ = 256 };
 
+enum { TSS_OVERLAY_SLOT = 15, TSS_OVERLAY_MASK = 1u << TSS_OVERLAY_SLOT };
+enum { TSS_NOT_ATTEMPTED, TSS_PRELOADING, TSS_MOUNTED, TSS_PRELOAD_FAILED };
+static volatile LONG tss_preload_state;
+
+static int tss_path(wchar_t* path, size_t capacity, int32_t slot)
+{
+    const char* configured = config_get("Game", "TssDir");
+    if (configured) {
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, configured, -1, path, (int)capacity))
+            return 0;
+    } else {
+        DWORD length = GetModuleFileNameW(NULL, path, (DWORD)capacity);
+        if (!length || length >= capacity) return 0;
+        wchar_t* name = wcsrchr(path, L'\\');
+        if (!name || wcscpy_s(name + 1, capacity - (name + 1 - path), L"game\\tss"))
+            return 0;
+    }
+    size_t length = wcslen(path);
+    return swprintf_s(path + length, capacity - length, L"\\NPWR04428_00-%d.tss", slot) >= 0;
+}
+
+static int tss_overlay_present(void)
+{
+    wchar_t path[32768];
+    if (!tss_path(path, ARRAYSIZE(path), TSS_OVERLAY_SLOT)) return 0;
+    DWORD attributes = GetFileAttributesW(path);
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 static uint32_t tss_read(PPUContext* ctx)
 {
     enum { INVALID_ARGUMENT = 0x8002a104u, READ_FAILED = 0x8002a10bu,
@@ -3706,20 +3773,7 @@ static uint32_t tss_read(PPUContext* ctx)
     uint64_t last_byte = end_ptr ? PPU_LD(g_base, end_ptr) : UINT64_MAX;
 
     wchar_t path[32768];
-    const char* configured = config_get("Game", "TssDir");
-    if (configured) {
-        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, configured, -1, path, ARRAYSIZE(path)))
-            return INVALID_ARGUMENT;
-    } else {
-        DWORD length = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
-        if (!length || length >= ARRAYSIZE(path)) return READ_FAILED;
-        wchar_t* name = wcsrchr(path, L'\\');
-        if (!name || wcscpy_s(name + 1, ARRAYSIZE(path) - (name + 1 - path), L"game\\tss"))
-            return READ_FAILED;
-    }
-    size_t length = wcslen(path);
-    if (swprintf_s(path + length, ARRAYSIZE(path) - length, L"\\NPWR04428_00-%d.tss", slot) < 0)
-        return INVALID_ARGUMENT;
+    if (!tss_path(path, ARRAYSIZE(path), slot)) return INVALID_ARGUMENT;
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) {
         fprintf(stderr, "[TSS] Could not open slot %d (Windows error %lu).\n", slot, GetLastError());
@@ -3733,6 +3787,19 @@ static uint32_t tss_read(PPUContext* ctx)
         return READ_FAILED;
     }
     uint64_t total = (uint64_t)file_size.QuadPart;
+    if (slot == TSS_OVERLAY_SLOT && !capacity) {
+        enum { FHM_HEADER_SIZE = 0x48 };
+        uint8_t header[20];
+        DWORD got;
+        if (total > INT32_MAX || !ReadFile(file, header, sizeof header, &got, NULL) ||
+            got != sizeof header || memcmp(header, "DPL\x01", 4) != 0 ||
+            PPU_LW(header, 16) > total - sizeof header ||
+            !PPU_LW(header, 12) || PPU_LW(header, 12) > PPU_LW(header, 16) / FHM_HEADER_SIZE) {
+            fprintf(stderr, "[TSS] Slot 15 has an invalid DPL header or size.\n");
+            CloseHandle(file);
+            return READ_FAILED;
+        }
+    }
     uint64_t end = last_byte < total ? last_byte + 1 : total;
     if (offset > end) offset = end;
     uint64_t available = end - offset;
@@ -3750,6 +3817,39 @@ static uint32_t tss_read(PPUContext* ctx)
     fprintf(stderr, "[TSS] Slot %d: %llu bytes available, %lu read.\n",
             slot, (unsigned long long)total, got);
     return got;
+}
+
+/* NPUB31347 02.11. File Tools uses this manager and synchronous request before
+   the startup FHM lookups. Local TSS reads are available without a PSN clock. */
+void ppu_preload_tss_slot15(PPUContext* ctx, uint8_t* base)
+{
+    enum { TSS_MANAGER = 0xdf02f0, GAME_TOC = 0xdb02e8, LOAD_TSS = 0x969800 };
+    if (tss_preload_state != TSS_NOT_ATTEMPTED || !PPU_LW(base, TSS_MANAGER) ||
+        !tss_overlay_present() ||
+        InterlockedCompareExchange(&tss_preload_state, TSS_PRELOADING, TSS_NOT_ATTEMPTED)
+            != TSS_NOT_ATTEMPTED) return;
+
+    PPUContext call = *ctx;
+    call.r[1] -= 0x80;
+    PPU_STD(base, (uint32_t)call.r[1], ctx->r[1]);
+    call.r[2] = GAME_TOC;
+    call.r[3] = TSS_MANAGER;
+    call.r[4] = TSS_OVERLAY_MASK;
+    call.r[5] = 600;
+    call.r[6] = 0;
+    uint32_t previous_function = g_curfn;
+    ppu_lookup(LOAD_TSS)(&call, base);
+    g_curfn = previous_function;
+    uint32_t result = (uint32_t)call.r[3];
+    InterlockedExchange(&tss_preload_state, result ? TSS_PRELOAD_FAILED : TSS_MOUNTED);
+    fprintf(stderr, "[TSS] Slot 15 startup preload returned 0x%08x.\n", result);
+}
+
+uint32_t ppu_tss_startup_mask(uint32_t mask)
+{
+    LONG state = tss_preload_state;
+    if (state == TSS_PRELOADING || state == TSS_PRELOAD_FAILED || !tss_overlay_present()) return mask;
+    return mask | TSS_OVERLAY_MASK;
 }
 
 static char g_http_path[160];
@@ -4532,7 +4632,9 @@ static int misc_hle(const char* name, PPUContext* ctx){
     if (IS("sceNpTusCreateTitleCtx")){ R(3)=1; return 1; }
     if (IS("sceNpTusCreateTransactionCtx")){ R(3)=2; return 1; }
     if (IS("sceNpTssGetData")){
-        if (config_get("GameServer", "Url")) { R(3)=tss_read(ctx); return 1; }
+        if (config_get("GameServer", "Url") || (int32_t)R(4) == TSS_OVERLAY_SLOT) {
+            R(3)=tss_read(ctx); return 1;
+        }
         uint32_t st=(uint32_t)R(5), stsz=(uint32_t)R(6);
         if(st && stsz && (uint64_t)st+stsz<=g_size) memset(g_base+st,0,stsz);
         R(3)=0; return 1; }

@@ -272,7 +272,14 @@ int vp_translate(const VpProgram* p, uint32_t* out, int cap,
     { uint32_t ar[]={c->ubo,SpvDecDescriptorSet,0}; spvm_d(m,SpvOpDecorate,ar,3); }
     { uint32_t ar[]={c->ubo,SpvDecBinding,0}; spvm_d(m,SpvOpDecorate,ar,3); }
     c->p_uni_v4=spvm_ptr(m,SpvSCUniform,m->t_vf[4]);
+    uint32_t t_v2i=0;
     if(vtex){
+        if(config_advanced("PS3_RSX_TXLHALF")){
+            spvm_cap(m,SpvCapImageQuery);
+            t_v2i=spvm_id(m);
+            uint32_t ar[]={t_v2i,m->t_i32,2};
+            spvm_g(m,SpvOpTypeVector,ar,3);
+        }
         c->t_img=spvm_id(m);
         { uint32_t ar[]={c->t_img,m->t_f32,1 ,0,0,0,1,0}; spvm_g(m,SpvOpTypeImage,ar,8); }
         c->t_simg=spvm_id(m);
@@ -455,14 +462,9 @@ int vp_translate(const VpProgram* p, uint32_t* out, int cap,
                 uint32_t lod=spvb_extract(m,m->t_f32,coord,3);
                 uint32_t c2=spvm_id(m);
                 { uint32_t ar[]={m->t_vf[2],c2,cx,cy}; spvm_b(m,SpvOpCompositeConstruct,ar,4); }
-                { static int th=-1;
-                  if(th<0) th=config_advanced("PS3_RSX_TXLHALF")?1:0;
-                  if(th){
-                    spvm_cap(m,SpvCapImageQuery);
+                if(t_v2i){
                     uint32_t im=spvm_id(m);
                     { uint32_t a2[]={c->t_img,im,img}; spvm_b(m,SpvOpImage,a2,3); }
-                    uint32_t t_v2i=spvm_id(m);
-                    { uint32_t a2[]={t_v2i,m->t_i32,2}; spvm_g(m,SpvOpTypeVector,a2,3); }
                     uint32_t szi=spvm_id(m);
                     { uint32_t a2[]={t_v2i,szi,im,spvm_ci(m,0)};
                       spvm_b(m,SpvOpImageQuerySizeLod,a2,4); }
@@ -472,7 +474,7 @@ int vp_translate(const VpProgram* p, uint32_t* out, int cap,
                       spvm_b(m,SpvOpCompositeConstruct,a2,4); }
                     uint32_t bias=spvb_bin(m,SpvOpFDiv,m->t_vf[2],halfc,sz);
                     c2=spvb_bin(m,SpvOpFAdd,m->t_vf[2],c2,bias);
-                  } }
+                }
                 r=spvm_id(m);
                 { uint32_t ar[]={m->t_vf[4],r,img,c2,2 ,lod};
                   spvm_b(m,SpvOpImageSampleExplicitLod,ar,6); }
