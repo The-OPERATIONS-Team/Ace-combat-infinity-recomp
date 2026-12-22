@@ -1842,11 +1842,41 @@ static Tex* tex_get(uint32_t unit){
 typedef struct {
     uint32_t ea, fmt, rect, pitch;
     uint64_t content_hash;
+    uint8_t* snapshot;
+    size_t snapshot_size;
     VkImage img; VkDeviceMemory mem; VkImageView view;
     uint64_t last_frame, use_frame; int ready; uint32_t w,h;
 } VTex;
 #define NVTEX 64
 static VTex g_vtex[NVTEX];
+
+/* Particle draws repeatedly bind multi-MiB float textures. Compare the raw
+   bytes on every bind, including within a frame, without a serial FNV pass.
+   Keep a shared budget across cache slots and hash padded or oversized data. */
+#define VTEX_SNAPSHOT_BUDGET (16u * 1024u * 1024u)
+static size_t g_vtex_snapshot_bytes;
+
+static void vtex_resize_snapshot(VTex* x, size_t size){
+    if(x->snapshot_size==size) return;
+    g_vtex_snapshot_bytes-=x->snapshot_size;
+    free(x->snapshot);
+    x->snapshot=NULL;
+    x->snapshot_size=0;
+    if(size && size<=VTEX_SNAPSHOT_BUDGET-g_vtex_snapshot_bytes){
+        x->snapshot=malloc(size);
+        if(x->snapshot){
+            x->snapshot_size=size;
+            g_vtex_snapshot_bytes+=size;
+        }
+    }
+}
+
+static uint64_t vtex_hash(const uint8_t* pixels, uint32_t pitch, uint32_t row_bytes, uint32_t h){
+    uint64_t hash=0xcbf29ce484222325ull;
+    for(uint32_t y=0;y<h;y++)
+        hash=fnv1a(pixels+(size_t)y*pitch,row_bytes,hash);
+    return hash;
+}
 
 static VkImageView vtex_get(uint32_t unit){
     { static int vw=-1; if(vw<0) vw=config_advanced("PS3_RSX_VTEXWHITE")?1:0;
@@ -1882,17 +1912,14 @@ static VkImageView vtex_get(uint32_t unit){
     if(pitch<row_bytes || pixels>=limit || (uint64_t)(h-1)*pitch+row_bytes>(uint64_t)(limit-pixels))
         return 0;
 
-    /* The terrain streamer can update a few heights at the same guest address.
-       Hash every texel so these writes invalidate the cached image. */
-    uint64_t content_hash=0xcbf29ce484222325ull;
-    for(uint32_t y=0;y<h;y++)
-        content_hash=fnv1a(pixels+(size_t)y*pitch,row_bytes,content_hash);
+    const size_t packed_size=pitch==row_bytes?(size_t)row_bytes*h:0;
     VTex* x=0;
     for(int i=0;i<NVTEX;i++){
         VTex* c2=&g_vtex[i];
         if(c2->ready&&c2->ea==ea&&c2->fmt==fmtw&&c2->rect==t->image_rect&&
            c2->pitch==pitch){
-            if(c2->content_hash==content_hash){
+            if(c2->snapshot ? memcmp(c2->snapshot,pixels,packed_size)==0
+                            : c2->content_hash==vtex_hash(pixels,pitch,row_bytes,h)){
                 c2->last_frame=c2->use_frame=g_frame;
                 return c2->view;
             }
@@ -1912,6 +1939,7 @@ static VkImageView vtex_get(uint32_t unit){
             return 0; }
         if(x->img&&(x->w!=w||x->h!=h)){
             cmd_submit();
+            vtex_resize_snapshot(x,0);
             vkDestroyImageView(g_dev,x->view,NULL); vkDestroyImage(g_dev,x->img,NULL);
             vkFreeMemory(g_dev,x->mem,NULL); memset(x,0,sizeof *x);
         }
@@ -1932,6 +1960,13 @@ static VkImageView vtex_get(uint32_t unit){
     }
     tstage_settle();
     float* dst=(float*)(g_tptr+g_toff); g_tstaged=1;
+    vtex_resize_snapshot(x,packed_size);
+    if(x->snapshot){
+        memcpy(x->snapshot,pixels,packed_size);
+        pixels=x->snapshot; /* Convert exactly the bytes used for future comparisons. */
+    } else {
+        x->content_hash=vtex_hash(pixels,pitch,row_bytes,h);
+    }
     for(uint32_t y=0;y<h;y++) for(uint32_t x2=0;x2<w;x2++){
         const uint8_t* pxl=pixels+(size_t)y*pitch+x2*bpp;
         float* o=dst+(y*w+x2)*4;
@@ -1970,7 +2005,7 @@ static VkImageView vtex_get(uint32_t unit){
             stages_for(b.dstAccessMask,0),0,0,0,0,0,1,&b);
     g_toff+=need;
     x->ea=ea; x->fmt=fmtw; x->rect=t->image_rect; x->pitch=pitch;
-    x->content_hash=content_hash; x->ready=1; x->last_frame=x->use_frame=g_frame;
+    x->ready=1; x->last_frame=x->use_frame=g_frame;
     { static long nv2; if(++nv2<=64){
         float lo2=dst[0],hi2=dst[0]; double sum=0;
         for(uint32_t i2=0;i2<w*h;i2++){ float v=dst[i2*4];
