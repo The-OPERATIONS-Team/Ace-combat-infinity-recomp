@@ -126,6 +126,7 @@ typedef struct {
 static Surf g_surf[NSURF];
 static uint64_t g_frame;
 static float g_render_scale=1.0f;
+static float g_point_size_limit;
 static uint32_t g_render_limit_w, g_render_limit_h;
 
 /* Round both edges in the same coordinate system, including for split blits. */
@@ -392,6 +393,13 @@ static int draw_up(void){
     g_dev=rsxvk_device(); g_phys=rsxvk_phys(); g_q=rsxvk_queue();
     VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(g_phys,&pp);
     init_render_scale(&pp.limits);
+    g_point_size_limit=rsxvk_point_size_max();
+    const char* point_cap=config_advanced("PS3_RSX_PSIZEMAX");
+    if(point_cap){
+        char* end;
+        float cap=strtof(point_cap,&end);
+        if(!*end && cap>=1.0f && cap<g_point_size_limit) g_point_size_limit=cap;
+    }
     g_ubo_align=(uint32_t)pp.limits.minUniformBufferOffsetAlignment;
     if(g_ubo_align<16) g_ubo_align=16;
 
@@ -1282,7 +1290,8 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
     int nfs=fp_translate(&fps,fs_spv,262144,&meta);
     if(!nfs){ static int wn2; if(wn2++<16) fprintf(stderr,"[RSXD] fp_translate failed\n"); return VK_NULL_HANDLE; }
     VpProgram vp={.instr=(const uint32_t(*)[4])g_rsx.vp_instr,.start=start,.nconst=468,
-                  .vtex_half_mask=vtex_half_mask};
+                  .vtex_half_mask=vtex_half_mask,
+                  .point_scale=scale_y,.point_size_limit=g_point_size_limit};
     uint32_t used=0, outs=0, vtexu=0;
     int nvs=vp_translate(&vp,vs_spv,262144,&used,&outs,&vtexu);
     if(!nvs){ static int wn; if(wn++<16) fprintf(stderr,"[RSXD] vp_translate failed\n"); return VK_NULL_HANDLE; }

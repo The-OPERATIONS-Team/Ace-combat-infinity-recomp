@@ -32,6 +32,7 @@ int rsxvk_have_mirror_clamp(void);
 #ifdef VK_VERSION_1_0
 VkDevice          rsxvk_device(void);
 VkPhysicalDevice  rsxvk_phys(void);
+float             rsxvk_point_size_max(void);
 VkQueue           rsxvk_queue(void);
 uint32_t          rsxvk_qfam(void);
 void rsxvk_present_image(VkImage img, uint32_t w, uint32_t h);
