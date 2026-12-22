@@ -26,7 +26,10 @@ static SpuThread* g_all_thr[16]; static volatile long g_all_n;
 static void lockline_lost(uint32_t line, const SpuThread* by);
 static void lockline_wake(uint32_t ea);
 static void spu_statecap(const char* dir);
+static int g_address_wait = 1;
 void spu_rt_set_mainmem(uint8_t* base, uint64_t size){
+    const char* wait = config_advanced("PS3_SPU_LL_ADDRESS_WAIT");
+    g_address_wait = !wait || strcmp(wait,"0") != 0;
     g_main = base; g_mainsz = size;
     statecap_register("spu",spu_statecap);
     timeBeginPeriod(1);
@@ -175,7 +178,17 @@ static void lockline_wake(uint32_t ea){
 }
 
 static void lockline_park(SpuThread* t, AtomStripe* st, LONG seen, uint32_t us){
-    if(t->wake_evt && t->slot < 16){
+    /* Most contended lines change before a kernel wait pays off. Keep the
+       high-resolution timer for fractional milliseconds. The waiter count
+       must be published before rechecking seq to avoid missing a wake. */
+    int address_wait = g_address_wait && us % 1000 == 0;
+    if(address_wait){
+        for(int i=0;i<100;i++){
+            if(__atomic_load_n(&st->seq, __ATOMIC_ACQUIRE) != seen) return;
+            YieldProcessor();
+        }
+    }
+    if(!address_wait && t->wake_evt && t->slot < 16){
         LONG bit = 1L << t->slot;
         InterlockedOr(&st->parked, bit);
         if(st->seq == seen) spu_timed_wait(t, t->wake_evt, us);
