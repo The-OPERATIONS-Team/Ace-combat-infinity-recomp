@@ -1413,6 +1413,27 @@ static DWORD WINAPI scan_thread(LPVOID p){
     }
     return 0;
 }
+static uint32_t system_language = 1;
+
+static void load_system_language(void){
+    /* Table indices are CellSysutilLang values for system parameter 0x0111. */
+    static const char* const tags[] = {
+        "ja-JP", "en-US", "fr-FR", "es-ES", "de-DE", "it-IT", "nl-NL", "pt-PT",
+        "ru-RU", "ko-KR", "zh-TW", "zh-CN", "fi-FI", "sv-SE", "da-DK", "no-NO",
+        "pl-PL", "pt-BR", "en-GB", "tr-TR"
+    };
+    const char* language = config_get("System", "Language");
+    if(!language) return;
+    for(uint32_t i=0; i<ARRAYSIZE(tags); i++){
+        if(!_stricmp(language, tags[i])){
+            system_language = i;
+            fprintf(stderr, "[System] Language = %s (%u)\n", tags[i], i);
+            return;
+        }
+    }
+    fprintf(stderr, "[System] Unknown Language setting, using en-US.\n");
+}
+
 static DWORD WINAPI cri_pump(LPVOID p);
 static DWORD WINAPI poke_thread(LPVOID p);
 static DWORD WINAPI scanval_thread(LPVOID p);
@@ -1420,6 +1441,7 @@ static DWORD WINAPI kick_thread(LPVOID p);
 static DWORD WINAPI evfprof_dump(LPVOID p);
 static void ppu_statecap(const char* dir);
 void ppu_rt_init(uint8_t* base, uint64_t size){
+    load_system_language();
     gcm_frame_rate_limit = gcm_read_frame_rate_limit();
     fprintf(stderr, "[GCM] Frame rate limit: %u FPS\n", gcm_frame_rate_limit);
     g_base=base; g_size=size;
@@ -4245,7 +4267,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
 
     if (IS("cellSysutilGetSystemParamInt")){
         uint32_t id=(uint32_t)R(3), o=(uint32_t)R(4); uint32_t v=0;
-        if(id==0x0111) v=1;
+        if(id==0x0111) v=system_language;
         else if(id==0x0112) v=1;
         if(o) PPU_STW(g_base,o,v);
         R(3)=0; return 1;
