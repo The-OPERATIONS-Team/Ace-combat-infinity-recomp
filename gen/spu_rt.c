@@ -1104,8 +1104,12 @@ static void spin_dump(SpuThread* t);
 static void spu_thread_prio(void){
     static int prio = -99;
     if(prio == -99){
-        const char* e = config_advanced("PS3_SPU_PRIO");
-        prio = e ? atoi(e) : THREAD_PRIORITY_BELOW_NORMAL;
+        /* Normal priority avoids frame-to-frame scheduler delays while the
+           six SPU workers are the critical path. Keep the old Advanced key
+           as an override for users who need the previous behavior. */
+        const char* e = config_tuning("Optimizations", "SPU_THREAD_PRIORITY");
+        if(!e) e = config_advanced("PS3_SPU_PRIO");
+        prio = e ? atoi(e) : 0;
     }
     if(prio) SetThreadPriority(GetCurrentThread(), prio);
 }

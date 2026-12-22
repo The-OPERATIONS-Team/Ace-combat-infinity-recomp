@@ -119,6 +119,7 @@ A few settings in `config.ini`:
 | `[Video] FrameRateLimit` | Rendered frames per second, from `30` to `240`. Defaults to `30`, which uses the original pacing |
 | `[Optimizations] SPU_LL_ADDRESS_WAIT` | Defaults to 1. Set to 0 for the original SPU event and timer waits. |
 | `[Optimizations] SPU_EVENT_LOG` | Defaults to 0. Set to 1 to log sampled SPU events. |
+| `[Optimizations] SPU_THREAD_PRIORITY` | Defaults to `0`, which keeps SPU workers at normal priority. Use `-1` to restore below-normal scheduling if the host needs more background headroom. |
 | `[RenderingFixes] RSX_TXLHALF` | Defaults to 1. Set to 0 to disable terrain correction. |
 | `[RenderingFixes] RSX_PSIZEMAX` | Leave blank for the device limit or specify a point size cap in pixels. |
 | `[Advanced] PROF` | Set to `1` to enable the profiler. F7 starts and stops a recording in `out/` |
