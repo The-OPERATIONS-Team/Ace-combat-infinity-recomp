@@ -73,11 +73,24 @@ static VkImageView dres_atlas(uint32_t ea, uint32_t w, uint32_t h,
     uint32_t bh=first->h;
     uint32_t zp=first->zpitch?first->zpitch:first->w*4u;
     Surf* band[8]; VkDescriptorSet dset[8];
-    for(uint32_t i=0;i<nband&&i<8;i++){
+    /* Consecutive draws often sample the same cascaded shadow map. Reuse
+       only a complete resolve, with the same inputs and untouched output.
+       Write IDs are global so a recycled surface slot cannot match. */
+    static struct {
+        uint64_t frame, output, inputs[8];
+        uint32_t count;
+        int mode;
+    } last;
+    if(nband>8) return 0;
+    int reuse=last.count==nband && last.frame==g_frame &&
+              last.mode==mode && last.output==dst->write_id;
+    for(uint32_t i=0;i<nband;i++){
         band[i]=i?dres_find(ea+i*zp*bh,first->w,bh):first;
         if(band[i]==dst) band[i]=0;
+        if(!band[i] || band[i]->write_id!=last.inputs[i]) reuse=0;
         dset[i]=VK_NULL_HANDLE;
     }
+    if(reuse) return rt_as_tex(ea,w,h);
     rp_end(); cmd_begin();
     VkImageMemoryBarrier zb={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask=VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -143,6 +156,14 @@ static VkImageView dres_atlas(uint32_t ea, uint32_t w, uint32_t h,
         zb.image=band[i]->z;
         vkCmdPipelineBarrier(g_cmd,stages_for(zb.srcAccessMask,1),
             stages_for(zb.dstAccessMask,0),0,0,0,0,0,1,&zb);
+    }
+    last.count=nband;
+    last.frame=g_frame;
+    last.mode=mode;
+    last.output=dst->write_id;
+    for(uint32_t i=0;i<nband;i++){
+        if(!dset[i]){ last.count=0; break; }
+        last.inputs[i]=band[i]->write_id;
     }
     { static long an; if(++an<=8){
         fprintf(stderr,"[RSXD] shadow atlas resolve zea=0x%x %ux%u bands=%u:",ea,w,h,nband);

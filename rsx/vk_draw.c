@@ -119,11 +119,15 @@ typedef struct {
     int inited;
     int layout;
     uint64_t last_frame;
+    uint64_t write_id;
+    uint64_t full_clear_id, additive_id;
+    uint32_t color_pitch;
     int zfloat;
     int hnext;
 } Surf;
 #define NSURF 96
 static Surf g_surf[NSURF];
+static uint64_t g_surface_write_id;
 static uint64_t g_frame;
 static float g_render_scale=1.0f;
 static float g_point_size_limit;
@@ -386,6 +390,8 @@ static void img_barrier1(VkImage img, VkImageAspectFlags aspect,
                          0,0,0,0,0,1,&b);
 }
 
+#include "vk_pipeline_cache.inc"
+
 static int draw_up(void){
     if(g_up) return g_up>0;
     if(!rsxvk_init()){ g_up=-1; return 0; }
@@ -600,6 +606,7 @@ static int draw_up(void){
         vkResetFences(g_dev,1,&g_fence);
       } }
 
+    pc_init(&pp);
     g_up=1;
     fprintf(stderr,"[RSXD] draw path up\n");
     return 1;
@@ -864,6 +871,8 @@ static Surf* surf_get(uint32_t ea, uint32_t w, uint32_t h){
 }
 
 static void rp_begin(Surf* s){
+    /* A draw or clear can change either attachment, even within a pass. */
+    s->write_id=++g_surface_write_id;
     if(g_in_rp&&g_cur==s) return;
     rp_end();
     cmd_begin();
@@ -935,6 +944,10 @@ static Surf* current_rt(void){
     uint32_t zea=g_rsx.zeta.pitch?resolve(g_rsx.zeta.offset,zloc):0;
     if(zea&&(!(g_rsx.depth_test||g_rsx.depth_mask)||g_rsx.zeta.pitch<w*2u)) zea=0;
     Surf* rt=surf_get((zea&&!g_rsx.color_mask)?zea:ea,w,h);
+    if(rt && rt->ea==ea && g_rsx.color_target==1 && rt->color_pitch!=g_rsx.color[0].pitch){
+        rt->color_pitch=g_rsx.color[0].pitch;
+        rt->full_clear_id=rt->additive_id=0;
+    }
     if(rt&&zea){
         if(rt->zea!=zea){ static int wnz; if(wnz++<32)
             fprintf(stderr,"[RSXD] surface 0x%x %ux%u zeta=0x%x pitch=%u\n",
@@ -1388,7 +1401,7 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
         .pDepthStencilState=&ds,.pColorBlendState=&cb,.pDynamicState=&dst,
         .layout=g_playout,.renderPass=isf?g_rpf:g_rp,.subpass=0};
     VkPipeline pipe;
-    VkResult r=vkCreateGraphicsPipelines(g_dev,VK_NULL_HANDLE,1,&pci,NULL,&pipe);
+    VkResult r=pc_create(&pci,&pipe);
     vkDestroyShaderModule(g_dev,vm,NULL); vkDestroyShaderModule(g_dev,fm,NULL);
     if(r){ fprintf(stderr,"[RSXD] pipeline create -> %d\n",(int)r); return VK_NULL_HANDLE; }
     g_dppipenew++;
@@ -1513,6 +1526,29 @@ static uint32_t tex_qhash(uint32_t ea, uint32_t bytes){
     return h;
 }
 
+/* ACI reuses the scene address and row pitch for a smaller additive
+   distortion mask. Vulkan keeps these extents in separate images. A full
+   scene clear invalidates the old mask, even when no new effect is drawn.
+   Reset on first use so multiple effect draws can still accumulate. */
+static int mask_needs_reset(const Surf* mask){
+    if(mask->isf || mask->color_pitch<=mask->w*4u) return 0;
+    for(int sl=g_surfhead[surf_hkey(mask->ea)];sl;sl=g_surf[sl-1].hnext){
+        const Surf* scene=&g_surf[sl-1];
+        if(scene->ea==mask->ea && !scene->isf && scene->color_pitch==mask->color_pitch &&
+           scene->w>mask->w && scene->h>mask->h && scene->full_clear_id>mask->write_id)
+            return 1;
+    }
+    return 0;
+}
+
+static void clear_additive_mask(Surf* mask){
+    /* Alpha is a blur weight. Opaque black would enable full-screen blur. */
+    VkClearAttachment color={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,
+                             .clearValue.color.float32={0,0,0,0}};
+    VkClearRect rect={.rect={{0,0},{mask->gpu_w,mask->gpu_h}},.layerCount=1};
+    vkCmdClearAttachments(g_cmd,1,&color,1,&rect);
+}
+
 static VkImageView rt_as_tex(uint32_t ea, uint32_t w, uint32_t h){
     Surf* best=0; Surf* wrong_size=0;
     for(int sl=g_surfhead[surf_hkey(ea)]; sl; sl=g_surf[sl-1].hnext){
@@ -1544,6 +1580,10 @@ static VkImageView rt_as_tex(uint32_t ea, uint32_t w, uint32_t h){
     {
         Surf* sf=best;
         if(sf){
+            if(sf->additive_id && sf->additive_id==sf->write_id && mask_needs_reset(sf)){
+                rp_begin(sf);
+                clear_additive_mask(sf);
+            }
             if(sf->layout!=1){
                 rp_end(); cmd_begin();
                 VkImageMemoryBarrier b={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -1641,6 +1681,15 @@ static void tex_retire(void){
     }
 }
 
+static int texture_debug_level(void){
+    static int level=-1;
+    if(level<0){
+        const char* value=config_advanced("PS3_RSX_TEXDBG");
+        level=value?atoi(value):0;
+    }
+    return level;
+}
+
 static Tex* tex_get(uint32_t unit){
     RsxTexture* t=&g_rsx.tex[unit];
     if(!(t->control0>>31)){ static int wnd; if(wnd++<16)
@@ -1731,6 +1780,8 @@ static Tex* tex_get(uint32_t unit){
         .image=x->img,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,nmip,0,faces}};
     vkCmdPipelineBarrier(g_cmd,stages_for(b.srcAccessMask,1),
             stages_for(b.dstAccessMask,0),0,0,0,0,0,1,&b);
+    static unsigned nt;
+    int log_texture=texture_debug_level() && nt<400;
     uint64_t l0sum=0; int l0_taken=0;
     uint32_t got_lev=0;
     for(uint32_t face=0;face<faces;face++){
@@ -1752,7 +1803,7 @@ static Tex* tex_get(uint32_t unit){
                     failed=1; break; }
                 if(!l0_taken){
                     l0_taken=1;
-                    for(uint32_t i2=0;i2<lw*lh;i2++){ uint32_t px=g_texscratch[i2];
+                    if(log_texture) for(uint32_t i2=0;i2<lw*lh;i2++){ uint32_t px=g_texscratch[i2];
                         l0sum+=(px&0xff)+((px>>8)&0xff)+((px>>16)&0xff); }
                     static int tdump=-1; static long tdn;
                     if(tdump<0) tdump=config_advanced("PS3_RSX_TEXDUMP")?1:0;
@@ -1819,11 +1870,11 @@ static Tex* tex_get(uint32_t unit){
     x->qhash=qh; x->ready=1; x->last_frame=x->use_frame=g_frame;
     x->use_drain=g_tex_drain;
     tex_link(x);
-    { static long nt; if(++nt<=400){
+    if(log_texture){
         uint32_t avg=(uint32_t)(l0sum/((uint64_t)w*h*3));
-        fprintf(stderr,"[RSXD] tex #%ld u%u fmt=0x%02x %ux%u mips=%u/%u pitch=%u "
+        fprintf(stderr,"[RSXD] tex #%u u%u fmt=0x%02x %ux%u mips=%u/%u pitch=%u "
                 "%s%s%s remap=0x%x ea=0x%x avg=%u\n",
-                nt,unit,fmt,w,h,x->nmip,(fmtw>>16)&0xff,pitch,
+                ++nt,unit,fmt,w,h,x->nmip,(fmtw>>16)&0xff,pitch,
                 GCM_TEX_LN(fmt)?"LN":"SZ",
                 type==FP_TEX_CUBE?" CUBE(6 faces)":"",
                 type==FP_TEX_3D?" 3D":"",t->control1,ea,avg);
@@ -1835,7 +1886,8 @@ static Tex* tex_get(uint32_t unit){
         if(avg<=2){ const uint8_t* rp=g_base+ea;
             fprintf(stderr,"[RSXD]   src:");
             for(int k2=0;k2<32;k2++) fprintf(stderr,"%s%02x",(k2&3)?"":" ",rp[k2]);
-            fprintf(stderr,"\n"); } } }
+            fprintf(stderr,"\n"); }
+    }
     return x;
 }
 
@@ -2006,15 +2058,27 @@ static VkImageView vtex_get(uint32_t unit){
     g_toff+=need;
     x->ea=ea; x->fmt=fmtw; x->rect=t->image_rect; x->pitch=pitch;
     x->ready=1; x->last_frame=x->use_frame=g_frame;
-    { static long nv2; if(++nv2<=64){
-        float lo2=dst[0],hi2=dst[0]; double sum=0;
-        for(uint32_t i2=0;i2<w*h;i2++){ float v=dst[i2*4];
-            if(v<lo2)lo2=v; if(v>hi2)hi2=v; sum+=v; }
+    /* Mapped upload memory can be write-combined. Inspect the CPU source
+       instead of reading the staging buffer back after every upload. */
+    static unsigned nv2;
+    if(texture_debug_level() && nv2<64){
+        float lo2=0,hi2=0;
+        double sum=0;
+        for(uint32_t y=0;y<h;y++) for(uint32_t col=0;col<w;col++){
+            uint32_t bits;
+            memcpy(&bits,pixels+(size_t)y*pitch+col*bpp,4);
+            bits=__builtin_bswap32(bits);
+            float v;
+            memcpy(&v,&bits,4);
+            if((!y&&!col)||v<lo2) lo2=v;
+            if((!y&&!col)||v>hi2) hi2=v;
+            sum+=v;
+        }
         fprintf(stderr,"[RSXD] vtex x[]: min=%g max=%g avg=%g\n",
-                lo2,hi2,sum/(double)(w*h)); } }
-    { static long nv2; if(++nv2<=64)
-        fprintf(stderr,"[RSXD] vtex #%ld u%u fmt=0x%02x %ux%u pitch=%u ea=0x%x\n",
-                nv2,unit,fmt,w,h,pitch,ea); }
+                lo2,hi2,sum/(double)(w*h));
+        fprintf(stderr,"[RSXD] vtex #%u u%u fmt=0x%02x %ux%u pitch=%u ea=0x%x\n",
+                ++nv2,unit,fmt,w,h,pitch,ea);
+    }
     return x->view;
 }
 
@@ -2163,6 +2227,15 @@ static void attr_fetch_one_native(const AttrFetch* f, uint32_t vi, uint8_t* out)
     default: memcpy(out,p,n); break;
     }
 }
+static inline void copy_be_floats(uint8_t* dst, const uint8_t* src, uint32_t count){
+    for(uint32_t i=0;i<count;i++){
+        uint32_t word;
+        memcpy(&word,src+4*i,4);
+        word=__builtin_bswap32(word);
+        memcpy(dst+4*i,&word,4);
+    }
+}
+
 static void attr_fetch_native_run(const AttrFetch* f, const uint32_t* vord, uint32_t nv,
                                   uint32_t vmax, uint8_t* dst){
     uint32_t n=f->abytes, ds=f->dststride, freq=f->freq;
@@ -2173,14 +2246,39 @@ static void attr_fetch_native_run(const AttrFetch* f, const uint32_t* vord, uint
         return;
     }
     const uint8_t* base=f->base; uint32_t stride=f->stride;
+    /* Select common layouts once per stream. Keep 3-component loads exact
+       since the final vertex can end at the guest memory boundary. */
+    if(f->swap==4 && n==16 && (!freq || !(freq&(freq-1)))){
+        uint32_t shift=freq&&!f->modulo ? __builtin_ctz(freq) : 0;
+        uint32_t mask=freq&&f->modulo ? freq-1 : UINT32_MAX;
+        for(uint32_t k=0;k<nv;k++){
+            uint32_t vi=(vord[k]&mask)>>shift;
+            copy_be_floats(dst+(size_t)k*16,base+(size_t)vi*stride,4);
+        }
+        return;
+    }
+    if(!freq && f->swap==4 && n==12){
+        for(uint32_t k=0;k<nv;k++)
+            copy_be_floats(dst+(size_t)k*12,base+(size_t)vord[k]*stride,3);
+        return;
+    }
+    if(!freq && f->swap==2 && n==6){
+        for(uint32_t k=0;k<nv;k++){
+            const uint8_t* p=base+(size_t)vord[k]*stride;
+            for(uint32_t i=0;i<6;i+=2){
+                dst[k*6+i]=p[i+1];
+                dst[k*6+i+1]=p[i];
+            }
+        }
+        return;
+    }
     for(uint32_t k=0;k<nv;k++){
         uint32_t vi=vord[k];
         if(freq) vi=f->modulo?vi%freq:vi/freq;
         const uint8_t* p=base+(size_t)vi*stride;
         uint8_t* o=dst+(size_t)k*ds;
         if(f->swap==4){
-            for(uint32_t i=0;i<n;i+=4){ uint32_t w; memcpy(&w,p+i,4);
-                w=__builtin_bswap32(w); memcpy(o+i,&w,4); }
+            copy_be_floats(o,p,n/4);
         } else if(f->swap==2){
             uint32_t i=0;
             for(;i+4<=n;i+=4){ uint32_t w; memcpy(&w,p+i,4);
@@ -2396,8 +2494,7 @@ void rsxd_end(void){
     VkImageView tview[16]; VkSampler tsamp[16];
     for(int u=0;u<16;u++){ tview[u]=white_view_for(tex_target((uint32_t)u));
                            tsamp[u]=g_sampler; }
-    static int tdbg=-1;
-    if(tdbg<0) { const char* e=config_advanced("PS3_RSX_TEXDBG"); tdbg=e?atoi(e):0; }
+    int tdbg=texture_debug_level();
     char tkind[17]; for(int i2=0;i2<17;i2++) tkind[i2]=0;
     static uint32_t whiteu=0xffffffffu;
     if(whiteu==0xffffffffu){ const char* e=config_advanced("PS3_RSX_WHITEU");
@@ -2552,24 +2649,37 @@ void rsxd_end(void){
         const uint8_t* ilim=guest_limit(iea,loc);
         const uint8_t* ibas=g_base+iea;
         uint64_t maxii=(ilim>ibas)?(uint64_t)(ilim-ibas)/isz:0;
-        int oob=0;
-        for(int i=0;i<g_nidx&&!oob;i++)
-            for(uint32_t j=0;j<g_idx[i].count;j++){
-                uint32_t ii=g_idx[i].first+j;
-                if((uint64_t)ii>=maxii){
-                    static int wn; if(wn++<8)
-                        fprintf(stderr,"[RSXD] index array 0x%x runs past guest "
-                                "memory at index %u (%llu readable) - draw "
-                                "truncated to %u indices\n",
-                                iea,ii,(unsigned long long)maxii,n);
-                    oob=1; break;
+        /* Validate each contiguous range once, including a partial last range. */
+        for(int i=0;i<g_nidx;i++){
+            uint32_t first=g_idx[i].first, count=g_idx[i].count;
+            uint64_t available=first<maxii ? maxii-first : 0;
+            if(count>available) count=(uint32_t)available;
+            uint32_t bias=g_rsx.vtx_base_idx;
+            if(type==1){
+                for(uint32_t j=0;j<count;j++){
+                    uint16_t w;
+                    memcpy(&w,ibas+(size_t)(first+j)*2,2);
+                    uint32_t v=__builtin_bswap16(w);
+                    raw[n+j]=v==rst?0xffffffffu:v+bias;
                 }
-                uint32_t v=(type==1)
-                    ? (uint32_t)((g_base[iea+ii*2]<<8)|g_base[iea+ii*2+1])
-                    : rd32(iea+ii*4);
-                raw[n++]=(g_rsx.restart_en&&v==rst)?0xffffffffu
-                                                   :v+g_rsx.vtx_base_idx;
+            } else {
+                for(uint32_t j=0;j<count;j++){
+                    uint32_t v;
+                    memcpy(&v,ibas+(size_t)(first+j)*4,4);
+                    v=__builtin_bswap32(v);
+                    raw[n+j]=(g_rsx.restart_en&&v==rst)?0xffffffffu:v+bias;
+                }
             }
+            n+=count;
+            if(count<g_idx[i].count){
+                static int wn; if(wn++<8)
+                    fprintf(stderr,"[RSXD] index array 0x%x runs past guest "
+                            "memory at index %u (%llu readable) - draw "
+                            "truncated to %u indices\n",
+                            iea,first+count,(unsigned long long)maxii,n);
+                break;
+            }
+        }
     } else {
         for(int i=0;i<g_narr;i++)
             for(uint32_t j=0;j<g_arr[i].count;j++)
@@ -2645,6 +2755,9 @@ void rsxd_end(void){
         uint8_t* dst=g_vptr+g_voff;
         if(!ok){
             memset(dst,0,(size_t)need);
+        } else if(af.kind==0){
+            for(uint32_t k=0;k<nuniq;k++)
+                memcpy(dst+(size_t)k*16,af.konst,16);
         } else if(af.native){
             attr_fetch_native_run(&af,vord,nuniq,vmax,dst);
         } else {
@@ -2782,7 +2895,13 @@ void rsxd_end(void){
     DP_T1(DP_DESC,t_desc);
 
     DP_T0(t_rec);
+    int additive=g_rsx.color_target==1 && g_rsx.blend_enable && g_rsx.blend_eq==0x80068006 &&
+                 g_rsx.blend_sfactor==0x10001 && g_rsx.blend_dfactor==0x10001 &&
+                 g_rsx.color_mask==0x1010101 && rt->color_pitch>rt->w*4u;
+    int reset_mask=additive && mask_needs_reset(rt);
     rp_begin(rt);
+    if(reset_mask) clear_additive_mask(rt);
+    if(additive) rt->additive_id=rt->write_id;
     vkCmdBindPipeline(g_cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipe);
     { uint32_t dynoff[2]={uoff,fpcoff};
       vkCmdBindDescriptorSets(g_cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_playout,
@@ -3081,6 +3200,11 @@ static void rsxd_clear_inner(uint32_t mask){
     if(dbgclr2<0) dbgclr2=config_advanced("PS3_RSXDBGCLR")?1:0;
     if(dbgclr2) g_rsx.clear_color=0xffff00ff;
     if(mask&0xf0){
+        if((mask&0xf0)==0xf0 && g_rsx.color_target==1 && !rt->isf &&
+           !cr.rect.offset.x && !cr.rect.offset.y &&
+           cr.rect.extent.width==rt->gpu_w && cr.rect.extent.height==rt->gpu_h &&
+           rt->ea==resolve(g_rsx.color[0].offset,dma_loc(g_rsx.ctx_dma_color[0])))
+            rt->full_clear_id=rt->write_id;
         uint32_t c=g_rsx.clear_color;
         ca[nca].aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;
         ca[nca].colorAttachment=0;
@@ -3397,6 +3521,7 @@ int rsxd_flip_present(uint32_t disp_ea, uint32_t w, uint32_t h){
         g_nretired=0;
     }
     DP_T1(DP_FLIP,t);
+    pc_tick();
     cachestats_dump();
     dprof_dump();
     return r;
