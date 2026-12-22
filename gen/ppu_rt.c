@@ -4978,6 +4978,8 @@ static int fiber_hle(const char* name, PPUContext* ctx){
 #define SYS_SPU_THREAD_EVENT_USER_KEY 0xFFFFFFFF53505501ull
 static int spu_intr_route(SpuThread* st, uint32_t intr, uint32_t data1){
     uint32_t code = intr>>24, data0 = intr&0xffffff;
+    static int event_log = -1;
+    if(event_log < 0) event_log = config_advanced("PS3_SPUEVENTLOG") ? 1 : 0;
     if (code==128 || code==192){
         uint32_t bit = data0 & 63;
         { static uint32_t dbg=0xffffffffu;
@@ -4988,16 +4990,18 @@ static int spu_intr_route(SpuThread* st, uint32_t intr, uint32_t data1){
                       (unsigned long)GetTickCount(),data1,bit,(void*)st,
                       spu_thread_pc(st)); }
         EvFlag* f = evf_lock(data1);
-        static volatile long n; long k=InterlockedIncrement(&n);
+        static volatile long n;
+        long k = event_log ? InterlockedIncrement(&n) : 0;
         if (f){
             f->bits |= 1ull<<bit;
             f->last_set_tid=~0ull; f->last_set_tick=GetTickCount();
             if(g_evfprof>0){ int hw=0; for(int i=0;i<6;i++) if(f->w[i].tid){hw=1;break;}
                 if(hw){ LARGE_INTEGER q; QueryPerformanceCounter(&q); f->p_set_qpc=q.QuadPart; } }
             WakeAllConditionVariable(&f->cv); LeaveCriticalSection(&f->cs);
-            if(k<=32||(k%32)==0) fprintf(stderr,"[SPU-EVF] %lu set id=0x%x bit=%u (n=%ld)\n",
-                                  (unsigned long)GetTickCount(),data1,bit,k);
-        } else if (k<=32)
+            if(event_log && (k<=32||(k%32)==0))
+                fprintf(stderr,"[SPU-EVF] %lu set id=0x%x bit=%u (n=%ld)\n",
+                        (unsigned long)GetTickCount(),data1,bit,k);
+        } else if (event_log && k<=32)
             fprintf(stderr,"[SPU-EVF] set id=0x%x bit=%u: no such flag\n",data1,bit);
         return 1;
     }
@@ -5018,10 +5022,13 @@ static int spu_intr_route(SpuThread* st, uint32_t intr, uint32_t data1){
             if (want_ack){ spu_push_inmbox(st, LV2_ESRCH); return 1; }
             return 0;
         }
-        static volatile long nlog=0;
-        long k=InterlockedIncrement(&nlog);
-        if(k<=12||(k%64)==0) fprintf(stderr,"[SPU-EV] %lu spup=%u data0=0x%x data1=0x%x -> q=0x%x (n=%ld)\n",
-                              (unsigned long)GetTickCount(),spup,data0,data1,g->spup_q[spup],k);
+        if(event_log){
+            static volatile long nlog=0;
+            long k=InterlockedIncrement(&nlog);
+            if(k<=12||(k%64)==0)
+                fprintf(stderr,"[SPU-EV] %lu spup=%u data0=0x%x data1=0x%x -> q=0x%x (n=%ld)\n",
+                        (unsigned long)GetTickCount(),spup,data0,data1,g->spup_q[spup],k);
+        }
         if (want_ack) spu_push_inmbox(st, 0);
         return 1;
     }
