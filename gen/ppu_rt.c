@@ -4978,8 +4978,11 @@ static int fiber_hle(const char* name, PPUContext* ctx){
 #define SYS_SPU_THREAD_EVENT_USER_KEY 0xFFFFFFFF53505501ull
 static int spu_intr_route(SpuThread* st, uint32_t intr, uint32_t data1){
     uint32_t code = intr>>24, data0 = intr&0xffffff;
-    static int event_log = -1;
-    if(event_log < 0) event_log = config_advanced("PS3_SPUEVENTLOG") ? 1 : 0;
+    static __declspec(thread) int event_log = -1;
+    if(event_log < 0){
+        const char* value = config_tuning("Optimizations", "SPU_EVENT_LOG");
+        event_log = value && strcmp(value, "0") != 0;
+    }
     if (code==128 || code==192){
         uint32_t bit = data0 & 63;
         { static uint32_t dbg=0xffffffffu;

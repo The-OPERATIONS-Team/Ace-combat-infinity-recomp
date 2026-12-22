@@ -84,22 +84,21 @@ same slope from a distance where the tree size cap cannot affect the result.
 
 ### Renderer settings
 
-Use these entries in the existing `[Advanced]` section of `config.ini` and
-restart the executable after editing.
+Restart the executable after editing these entries in `config.ini`.
 
 ```ini
-[Advanced]
+[RenderingFixes]
 RSX_TXLHALF = 1
 RSX_PSIZEMAX =
+
+[Advanced]
 RSX_POINTDBG =
 ```
 
-The terrain correction is opt-in. Clear `RSX_TXLHALF` to disable it.
-The [configuration parser](../gen/config.c) treats any nonempty value,
-including `0`, as present for this switch and `RSX_POINTDBG`. Set
-`RSX_POINTDBG = 1` to log inputs and constants for the first eight point
-draws. `RSX_PSIZEMAX` accepts a numeric cap in rendered pixels from 1 up
-to the device limit.
+Terrain correction defaults to enabled. Set `RSX_TXLHALF = 0` to disable it.
+Leave `RSX_PSIZEMAX` blank to use the device limit, or set a cap in rendered
+pixels between 1 and that limit. Set `RSX_POINTDBG = 1` for diagnostics
+on the first eight point draws and clear it to stop logging.
 
 ## SPU MLAA stalls
 

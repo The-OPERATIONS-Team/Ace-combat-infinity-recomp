@@ -117,7 +117,13 @@ A few settings in `config.ini`:
 | `[Video] Present` | `fifo` waits for your monitor's vsync. The default is `mailbox` when the driver offers it |
 | `[Video] RenderScale` | Internal GPU rendering multiplier from `1.0` to `3.0`. The default is `1.0`. `1.5` renders a 1280×720 target at 1920×1080, and `2.0` renders it at 2560×1440 |
 | `[Video] FrameRateLimit` | Rendered frames per second, from `30` to `240`. Defaults to `30`, which uses the original pacing |
+| `[Optimizations] SPU_LL_ADDRESS_WAIT` | Defaults to 1. Set to 0 for the original SPU event and timer waits. |
+| `[Optimizations] SPU_EVENT_LOG` | Defaults to 0. Set to 1 to log sampled SPU events. |
+| `[RenderingFixes] RSX_TXLHALF` | Defaults to 1. Set to 0 to disable terrain correction. |
+| `[RenderingFixes] RSX_PSIZEMAX` | Leave blank for the device limit or specify a point size cap in pixels. |
 | `[Advanced] PROF` | Set to `1` to enable the profiler. F7 starts and stops a recording in `out/` |
+
+The four optimization and rendering settings above also accept legacy entries in `[Advanced]`. A key in its new section takes precedence, including a blank value that restores the default.
 
 Put other runtime and replay diagnostic settings under `[Advanced]`. Use their previous names without the `PS3_` prefix, for example `RSXTRACE = 1`. For switches enabled by the presence of a value, leave the value blank to disable them. Put comments on separate lines.
 

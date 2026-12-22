@@ -28,7 +28,7 @@ static void lockline_wake(uint32_t ea);
 static void spu_statecap(const char* dir);
 static int g_address_wait = 1;
 void spu_rt_set_mainmem(uint8_t* base, uint64_t size){
-    const char* wait = config_advanced("PS3_SPU_LL_ADDRESS_WAIT");
+    const char* wait = config_tuning("Optimizations", "SPU_LL_ADDRESS_WAIT");
     g_address_wait = !wait || strcmp(wait,"0") != 0;
     g_main = base; g_mainsz = size;
     statecap_register("spu",spu_statecap);

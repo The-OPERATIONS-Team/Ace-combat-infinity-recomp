@@ -400,7 +400,7 @@ static int draw_up(void){
     VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(g_phys,&pp);
     init_render_scale(&pp.limits);
     g_point_size_limit=rsxvk_point_size_max();
-    const char* point_cap=config_advanced("PS3_RSX_PSIZEMAX");
+    const char* point_cap=config_tuning("RenderingFixes", "RSX_PSIZEMAX");
     if(point_cap){
         char* end;
         float cap=strtof(point_cap,&end);
@@ -1186,7 +1186,10 @@ static int terrain_grid_axis(uint32_t dimension){
 
 static uint32_t vtex_half_texel_mask(void){
     static int enabled=-1;
-    if(enabled<0) enabled=config_advanced("PS3_RSX_TXLHALF")?1:0;
+    if(enabled<0){
+        const char* value=config_tuning("RenderingFixes", "RSX_TXLHALF");
+        enabled=!value || strcmp(value,"0")!=0;
+    }
     if(!enabled) return 0;
 
     /* OEL's terrain displacement maps are X32F grids with 2^n+1 samples.
