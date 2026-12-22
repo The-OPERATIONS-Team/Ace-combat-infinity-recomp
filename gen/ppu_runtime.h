@@ -20,7 +20,8 @@ typedef struct PPUContext {
     uint64_t lr, ctr;
     uint8_t  ca, ov, so;
     uint32_t fpscr, vrsave;
-    uint64_t reserve_addr;
+    uint32_t reserve_addr;
+    int32_t  reserve_seq;
     uint64_t reserve_value;
     uint8_t  reserve_valid;
     uint32_t resume_pc;

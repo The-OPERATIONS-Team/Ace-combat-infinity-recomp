@@ -2930,11 +2930,29 @@ typedef struct {
 
 static __declspec(thread) MlaaTrace* mlaa_callback_trace;
 
-/* Called after the original SPURS submission in game/patches.txt. */
-void ppu_mlaa_submit_result(PPUContext* ctx){
+/* The guest loop at 0xaca070 advances even on rejection. At 0x1e012748
+   the SPURS mask check returns 0x80410905 without setting the signal bit.
+   Retry only that submission, never the already accepted jobs. */
+void ppu_mlaa_submit(PPUContext* ctx, uint8_t* base, PPCFunc submit){
     MlaaTrace* t=mlaa_callback_trace;
-    if(t && t->result_count<t->count)
-        t->submitted[t->result_count++]=(uint32_t)ctx->r[3];
+    uint64_t toc=ctx->r[2], chain=ctx->r[3], job=ctx->r[4], lr=ctx->lr;
+    submit(ctx,base);
+    if(!t || t->result_count>=t->count) return;
+    unsigned retries=0;
+    while((uint32_t)ctx->r[3]==0x80410905u && GetTickCount()-t->started<250){
+        if(retries++<4) SwitchToThread();
+        else Sleep(1);
+        /* The import thunk saves the caller's TOC on entry. */
+        ctx->r[2]=toc;
+        ctx->r[3]=chain;
+        ctx->r[4]=job;
+        ctx->lr=lr;
+        submit(ctx,base);
+    }
+    if(retries)
+        fprintf(stderr,"[MLAA] sequence=0x%x job=%u retries=%u result=0x%08x\n",
+                t->sequence,(uint32_t)job,retries,(uint32_t)ctx->r[3]);
+    t->submitted[t->result_count++]=(uint32_t)ctx->r[3];
 }
 
 static int gcm_trace_mlaa(MlaaTrace* t, uint32_t opd, uint32_t cause, int callback_enabled){

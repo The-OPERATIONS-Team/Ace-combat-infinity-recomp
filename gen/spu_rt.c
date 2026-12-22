@@ -203,7 +203,7 @@ uint32_t ppu_lwarx(PPUContext* ctx, uint8_t* base, uint32_t ea){
     AtomStripe* st = atom_stripe(ea);
     uint32_t raw; LONG s;
     do { s = atom_seq_even(st); memcpy(&raw, base+ea, 4); } while(!atom_seq_same(st, s));
-    ctx->reserve_addr=ea; ctx->reserve_value=raw; ctx->reserve_valid=1;
+    ctx->reserve_addr=ea; ctx->reserve_seq=s; ctx->reserve_value=raw; ctx->reserve_valid=1;
     return __builtin_bswap32(raw);
 }
 uint64_t ppu_ldarx(PPUContext* ctx, uint8_t* base, uint32_t ea){
@@ -211,15 +211,21 @@ uint64_t ppu_ldarx(PPUContext* ctx, uint8_t* base, uint32_t ea){
     AtomStripe* st = atom_stripe(ea);
     uint64_t raw; LONG s;
     do { s = atom_seq_even(st); memcpy(&raw, base+ea, 8); } while(!atom_seq_same(st, s));
-    ctx->reserve_addr=ea; ctx->reserve_value=raw; ctx->reserve_valid=1;
+    ctx->reserve_addr=ea; ctx->reserve_seq=s; ctx->reserve_value=raw; ctx->reserve_valid=1;
     return __builtin_bswap64(raw);
+}
+/* SPURS reads several masks in one 128-byte reservation. An SPU can change
+   a neighboring mask without changing the conditional store's target word.
+   A stripe collision may also force a harmless guest retry. */
+static int ppu_reservation_matches(const PPUContext* ctx, AtomStripe* st, uint32_t ea){
+    return ctx->reserve_valid && ctx->reserve_addr==ea && atom_seq_same(st,ctx->reserve_seq);
 }
 void ppu_stwcx(PPUContext* ctx, uint8_t* base, uint32_t ea, uint32_t v){
     atomic_lock_init();
     int ok=0;
     AtomStripe* st = atom_stripe(ea);
     AcquireSRWLockExclusive(&st->lk);
-    if(ctx->reserve_valid){
+    if(ppu_reservation_matches(ctx,st,ea)){
         uint32_t cur; memcpy(&cur, base+ea, 4);
         if(cur==(uint32_t)ctx->reserve_value){ uint32_t want=__builtin_bswap32(v);
             atom_write_begin(st); memcpy(base+ea,&want,4); atom_write_end(st); ok=1; }
@@ -233,7 +239,7 @@ void ppu_stdcx(PPUContext* ctx, uint8_t* base, uint32_t ea, uint64_t v){
     int ok=0;
     AtomStripe* st = atom_stripe(ea);
     AcquireSRWLockExclusive(&st->lk);
-    if(ctx->reserve_valid){
+    if(ppu_reservation_matches(ctx,st,ea)){
         uint64_t cur; memcpy(&cur, base+ea, 8);
         if(cur==ctx->reserve_value){ uint64_t want=__builtin_bswap64(v);
             atom_write_begin(st); memcpy(base+ea,&want,8); atom_write_end(st); ok=1; }
