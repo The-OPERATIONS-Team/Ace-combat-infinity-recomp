@@ -5,7 +5,7 @@ Work in increasing order of implementation and validation difficulty. The previo
 | Order | Area | Change to evaluate | Acceptance check | State |
 | --- | --- | --- | --- | --- |
 | 01 | [SPU scheduling](01-SPU-scheduling.md) | Compare normal and below-normal workers with verified thread priorities | Stable frame time and CPU cost in the same menu | Below normal restored |
-| 02 | [SPU polling](02-SPU-polling.md) | Compare complete reservation lines directly during idle detection | Same idle decisions on test streams, no lost wakeups, lower cost | Measuring |
+| 02 | [SPU polling](02-SPU-polling.md) | Compare complete reservation lines directly during idle detection | Same idle decisions on test streams, no lost wakeups, lower cost | Prototype rejected |
 | 03 | SPU byte shuffles | Simplify endian conversions in SHUFB using native lane indices | Compare every selector and overlapping register case against the scalar path | Planned |
 | 04 | RSX draw setup | Profile descriptor updates and skip identical bindings inside a command buffer | Replay identical frames and check state resets, CPU time and image differences | Planned |
 | 05 | SPU code generation | Extend block dispatch to other measured hot jobs individually | Verify continuation PCs, relocation and fallback. Check code size and build time | Planned |
