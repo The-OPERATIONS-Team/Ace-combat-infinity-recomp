@@ -2833,6 +2833,52 @@ double ppu_ui_frame_step(void){
     return frames < 3.0 ? frames : 3.0;
 }
 
+int ppu_ui_whole_frames(double* rest){
+    *rest += ppu_ui_frame_step() * (1000.0 / 1001.0);
+    int frames = (int)*rest;
+    *rest -= frames;
+    return frames;
+}
+
+static int scene_held;
+static int scene_timed;
+
+int ppu_scene_hold(PPUContext* ctx){
+    if(!scene_timed) return 0;
+    if(scene_held) return 1;
+    ctx->f[31] = 1.0f / 30.0f;
+    return 0;
+}
+
+int ppu_scene_update(PPUContext* ctx, uint8_t* base, PPCFunc update){
+    static double owed;
+    static uint32_t last_frame;
+    if(!ppu_gcm_extended_frame_rate()){
+        update(ctx, base);
+        return 0;
+    }
+    uint64_t toc = ctx->r[2], scene = ctx->r[3], lr = ctx->lr;
+    uint32_t frame = PPU_LW(base, 0xe94440 + 0x2c);
+    int steps = 1;
+    if(frame - last_frame > 2) owed = 0.0;
+    else steps = ppu_ui_whole_frames(&owed);
+    last_frame = frame;
+
+    scene_timed = 1;
+    scene_held = steps == 0;
+    update(ctx, base);
+    for(int i = 1; i < steps && !PPU_LW(base, (uint32_t)scene + 4); i++){
+        ctx->r[2] = toc;
+        ctx->r[3] = scene;
+        ctx->lr = lr;
+        ctx->f[1] = 0.0;
+        update(ctx, base);
+    }
+    scene_timed = 0;
+    scene_held = 0;
+    return 1;
+}
+
 static unsigned gcm_read_frame_rate_limit(void){
     const char* value = config_get("Video", "FrameRateLimit");
     if(!value) return 30;

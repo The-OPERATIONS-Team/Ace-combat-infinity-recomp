@@ -123,7 +123,7 @@ Put other runtime and replay diagnostic settings under `[Advanced]`. Use their p
 
 Restart the game after changing `RenderScale`. The multiplier applies to GPU render targets in RSX local memory. SPU MLAA and CPU-visible buffers use the game's original dimensions and pitch. The resizable window displays the rendered frame at its current size.
 
-Set `FrameRateLimit = 60` under `[Video]` and restart to allow up to 60 rendered frames per second. The game continues to measure simulation time in real seconds. Frame-based menu animation uses the original 30 FPS timing. The achieved rate depends on the scene, hardware, and Vulkan presentation mode.
+Set `FrameRateLimit = 60` under `[Video]` and restart to allow up to 60 rendered frames per second. The game continues to measure simulation time in real seconds. In-game cutscenes and frame-based menu animation use the original 30 FPS timing. The achieved rate depends on the scene, hardware, and Vulkan presentation mode.
 
 F8 writes a full state snapshot to `out/` and F9 starts or stops a gameplay capture that `rsxreplay` can play back. Both are for debugging.
 

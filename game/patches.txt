@@ -15,3 +15,12 @@
 0x00663370 0x38e000c9 replace ctx->r[7] = 253;
 0x00461374 0x7b200020 guard extern int ppu_mlaa_has_input(void); if (!ppu_mlaa_has_input()) ctx->r[0] = 0;
 0x00461390 0x38e00288 guard extern int ppu_mlaa_has_input(void); if (!ppu_mlaa_has_input()) ctx->r[7] = 0;
+0x00197910 0x39290001 guard static double rest; extern int ppu_gcm_extended_frame_rate(void); extern int ppu_ui_whole_frames(double*); if (ppu_gcm_extended_frame_rate()) ctx->r[9] = (uint32_t)(ctx->r[9] + ppu_ui_whole_frames(&rest));
+0x001a3f60 0xc0050018 guard extern int ppu_gcm_extended_frame_rate(void); extern double ppu_ui_frame_step(void); if (ppu_gcm_extended_frame_rate()) ctx->f[0] = (float)(PPU_LFS(base, (uint32_t)(ctx->r[5] + 24)) * ppu_ui_frame_step());
+0x001a4038 0xc01f0010 guard extern int ppu_gcm_extended_frame_rate(void); extern double ppu_ui_frame_step(void); if (ppu_gcm_extended_frame_rate()) ctx->f[0] = (float)(PPU_LFS(base, (uint32_t)(ctx->r[31] + 16)) * ppu_ui_frame_step());
+0x001a9d04 0xc1823314 guard extern int ppu_gcm_extended_frame_rate(void); extern double ppu_ui_frame_step(void); if (ppu_gcm_extended_frame_rate()) ctx->f[12] = (float)(PPU_LFS(base, (uint32_t)(ctx->r[2] + 13076)) * ppu_ui_frame_step());
+0x001a9d08 0xc1623318 guard extern int ppu_gcm_extended_frame_rate(void); extern double ppu_ui_frame_step(void); if (ppu_gcm_extended_frame_rate()) ctx->f[11] = (float)(PPU_LFS(base, (uint32_t)(ctx->r[2] + 13080)) * ppu_ui_frame_step());
+0x001a9df0 0xec0041fa guard extern int ppu_gcm_extended_frame_rate(void); extern double ppu_ui_frame_step(void); if (ppu_gcm_extended_frame_rate()) ctx->f[0] = (float)((ctx->f[0] * ctx->f[7] + ctx->f[8]) * ppu_ui_frame_step());
+0x0028fa14 0xfc20f890 guard extern int ppu_scene_hold(PPUContext*); if (ppu_scene_hold(ctx)) goto loc_28fde8;
+0x0029f564 0x4bff03cd replace extern int ppu_scene_update(PPUContext*, uint8_t*, PPCFunc); ctx->lr = 0x29f568ull; if (ppu_scene_update(ctx, base, sub_28f930)) goto loc_29f680;
+0x00824ee8 0x39290001 guard extern int ppu_gcm_extended_frame_rate(void); if (ppu_gcm_extended_frame_rate()) ctx->r[9] = 2;
