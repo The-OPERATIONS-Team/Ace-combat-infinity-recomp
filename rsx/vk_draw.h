@@ -13,6 +13,7 @@ void rsxd_report(uint32_t arg);
 void rsxd_i2d_word(uint32_t arg);
 
 int rsxd_flip_present(uint32_t disp_ea, uint32_t w, uint32_t h);
+void rsxd_set_default_shot_interval(int interval);
 
 extern int g_shot_req;
 static inline void rsxd_shot_request(void){ g_shot_req = 1; }

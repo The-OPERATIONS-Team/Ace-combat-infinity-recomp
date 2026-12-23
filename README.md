@@ -4,14 +4,14 @@ A static recompilation of the PS3 version of ACE COMBAT INFINITY (NPUB31347) to 
 
 The game's PowerPC and SPU code is translated to C ahead of time and compiled like any other program, so nothing is interpreted or JIT-compiled while you play. The PS3 operating system and the system libraries the game calls are reimplemented by the runtime in `gen/`. Graphics run through a Vulkan renderer that translates the PS3 GPU's command stream and shaders as the game issues them.
 
-The official servers shut down in 2018. The runtime answers the game's online calls locally and removes the fuel requirement, so the campaign can be played offline.
+The official servers shut down in 2018. By default, the runtime answers the game's online calls locally and removes the fuel requirement, so the campaign can be played offline.
 
 No game code or data is in this repository. You need your own copy of the game and you generate the recompiled sources yourself.
 
 ## Status
 
 - The campaign boots, plays and moves between missions.
-- Renders at the game's native 1280x720. There is no resolution scaling yet.
+- Renders at the game's native resolution by default, with optional internal resolution scaling.
 - Shaders are converted the first time they are used, so expect small hitches in new scenes.
 - Progress is not saved between sessions yet.
 - Multiplayer modes don't work.
@@ -83,14 +83,13 @@ This is the long step: around 10 to 15 minutes on a 12-thread CPU. The SPU job f
 
 If you downloaded a release, follow the `README.txt` that comes with it. You only need your decrypted `EBOOT.ELF` and the game's `USRDIR` folder.
 
-For your own build, point `PS3_FS_ROOT` at the game's `USRDIR` folder and start the exe:
+Copy `config.example.ini` to `config.ini` next to `game.exe`. Set `[Game] UsrDir` to the absolute path of your game's `USRDIR` folder, or leave it blank to use `game\USRDIR` next to the executable. Leave `[Game] Eboot` blank to use `game\EBOOT.ELF` or the path supplied when generating the sources. To capture the runtime diagnostics, run:
 
 ```
-set PS3_FS_ROOT=C:\path\to\NPUB31347\USRDIR
 gen\build\game.exe 2> game.log
 ```
 
-Without `PS3_FS_ROOT` the game uses `game\USRDIR` next to `game.exe`. The runtime writes a lot of diagnostics to stderr, so redirect it to a file.
+The game reads `config.ini` on startup. If the file is absent, the built-in defaults apply.
 
 Controllers work through XInput and SDL3, so Xbox pads and a DualShock 4 both work. On the keyboard:
 
@@ -108,17 +107,88 @@ Controllers work through XInput and SDL3, so Xbox pads and a DualShock 4 both wo
 | Enter | Start |
 | Backspace | Select |
 
-A few environment variables you might want:
+A few settings in `config.ini`:
 
-| Variable | Effect |
+| Setting | Effect |
 | --- | --- |
-| `PS3_FS_ROOT` | The game's `USRDIR` folder |
-| `PS3_FUEL` | Sortie tickets granted per refill (default 6). `0` turns the offline fuel patch off |
-| `PS3_AUDIO_VOL` | Master volume, default `1.0` |
-| `PS3_PRESENT` | `fifo` waits for your monitor's vsync. The default is `mailbox` when the driver offers it |
-| `PS3_PROF=1` | Enables the profiler. F7 starts and stops a recording, written to `out/` |
+| `[Game] Fuel` | Sortie tickets granted per refill (default 6). `0` turns the offline fuel patch off |
+| `[Audio] Volume` | Master volume, default `1.0` |
+| `[Input] GamepadForegroundOnly` | `1` requires window focus for gamepads and is the default. `0` allows gamepads to work in the background. Keyboard input always requires focus |
+| `[Video] Present` | `fifo` waits for your monitor's vsync. The default is `mailbox` when the driver offers it |
+| `[Video] RenderScale` | Internal GPU rendering multiplier from `1.0` to `3.0`. The default is `1.0`. `1.5` renders a 1280×720 target at 1920×1080, and `2.0` renders it at 2560×1440 |
+| `[Video] FrameRateLimit` | Rendered frames per second, from `30` to `240`. Defaults to `30`, which uses the original pacing |
+| `[Advanced] PROF` | Set to `1` to enable the profiler. F7 starts and stops a recording in `out/` |
+
+Put other runtime and replay diagnostic settings under `[Advanced]`. Use their previous names without the `PS3_` prefix, for example `RSXTRACE = 1`. For switches enabled by the presence of a value, leave the value blank to disable them. Put comments on separate lines.
+
+Restart the game after changing `RenderScale`. The multiplier applies to GPU render targets in RSX local memory. SPU MLAA and CPU-visible buffers use the game's original dimensions and pitch. The resizable window displays the rendered frame at its current size.
+
+Set `FrameRateLimit = 60` under `[Video]` and restart to allow up to 60 rendered frames per second. The game continues to measure simulation time in real seconds. Frame-based menu animation uses the original 30 FPS timing. The achieved rate depends on the scene, hardware, and Vulkan presentation mode.
 
 F8 writes a full state snapshot to `out/` and F9 starts or stops a gameplay capture that `rsxreplay` can play back. Both are for debugging.
+
+### RPCN sign-in
+
+Fill in the `[RPCN]` section to use RPCN protocol 32. Leave `Host` blank for offline mode.
+
+| Key | Value |
+| --- | --- |
+| `Host` | RPCN host name or IP address, without a scheme or port |
+| `Port` | RPCN TCP port. Defaults to `31313` |
+| `NpId` | RPCN account ID |
+| `Password` | Original RPCN account password in plain text. Use double quotes if the password starts or ends with spaces |
+| `Token` | RPCN token if the server requires one |
+
+The client reads the server certificate on every TLS connection, including reconnects, and validates it before sending credentials. It uses Windows trust for CA-signed certificates. On the first connection to a self-signed server, it saves that certificate's SHA-256 fingerprint under `rpcn-trust` next to `game.exe`, with a separate record for each host and port. An existing `CertSha256` setting can seed the trust record. After a successful connection you can remove the setting from `config.ini`. If the server replaces its self-signed certificate, verify the replacement with the server operator, then delete the trust record named in the game log and connect again.
+
+During sign-in the runtime uses the RPCN account profile and network clock. Guest NP ticket requests return the bytes issued by RPCN.
+
+The client derives the RPCN login value in memory using the same algorithm as RPCS3. Replace any previously copied `rpcn.yml` password value with the original account password. Save `config.ini` as UTF-8 for passwords containing non-ASCII characters.
+
+### ACI game server
+
+Configure RPCN as above and run ACI-CN-Game-Server. Put its HTTP origin in `[GameServer] Url` and point `[Game] TssDir` at the folder containing your RPCS3 `NPWR04428_00-*.tss` files. The default TSS folder is `game\tss` next to the executable. For example, a game server started with `--bind-ip 127.0.0.1 --http-port 43180 --no-https` uses this configuration.
+
+```ini
+[Game]
+TssDir = D:\RPCS3\portable\tss
+
+[GameServer]
+Url = http://127.0.0.1:43180
+```
+
+The client sends the game's HTTP requests to this origin, including the RPCN-issued ticket in `/Wind/authorize`. For an HTTPS origin the certificate must be trusted by Windows. Leave both `[RPCN] Host` and `[GameServer] Url` blank to play offline.
+
+The runtime automatically completes the agreement step whenever the game requests it during sign-in.
+
+With both `[RPCN] Host` and `[GameServer] Url` configured, the game reads and writes cloud saves and counters through RPCN Title User Storage (TUS). Use the same RPCN server and account to resume progress on another installation. An empty slot starts a new save. An RPCN or storage error is reported to the game.
+
+The local game server integration covers startup and menu HTTP calls. With RPCN enabled, the runtime uses its Matching2 server and world lists, filtered room searches, and room creation, join, and leave requests. Configure the title's world in the RPCN server configuration. The local ACI-CN-RPCN fixture uses server 1 and world 65537 for `NPWR04428_00`.
+
+### Slot 15 TSS overlay
+
+Put the File Tools output `NPWR04428_00-15.tss` in `[Game] TssDir` or the default `game\tss` directory alongside the existing TSS files. The recompiled NPUB31347 02.11 build mounts it at startup, including offline play. The game resolves duplicate FHM roots by date and its existing source priority rules.
+
+On the North American region (index 0), the observed online mount order was `15 -> 0 -> 5 -> 6`. The game read the slot 15 payload once. In both offline and online startup, the first lookups of `DEC73B58` and `375BA2DC` selected the slot 15 roots dated `2016010201`. The same lookups selected the original PAC roots dated `2016010101` when the overlay was absent.
+
+### Peer networking
+
+Online play uses IPv4 UDP port 3658 for both RPCN endpoint registration (server UDP 3657) and peer traffic. Leave `BindAddress` under `[RPCN]` blank to follow the local interface used by RPCN. Set a local IPv4 address only to select a specific interface. If RPCS3 already owns UDP 3658 on the same machine, automatic binding keeps a separate Internet endpoint and uses `127.0.0.2:3658` for traffic to the local RPCS3 host. Offline mode needs no UDP listener.
+
+The runtime honors explicit Matching2 signaling options. When the game registers a signaling callback without providing a topology, room creation requests a mesh. The log reports UDP registration, peer establishment (`0x5102`) and disconnection (`0x5101`). Room search uses sceNpSignaling to resolve the owner through RPCN, then exchanges probe datagrams over the verified SIGN connection before joining. Lobby traffic uses RPCS3-compatible U2S0 streams on the same UDP socket. The log distinguishes RPCN membership ([NP2]), peer establishment ([P2P]) and stream negotiation ([U2S]). There is no relay fallback.
+
+On the same machine, ACI caches its IPv4 address pair before resolving the room host. The runtime refreshes that pair before the pre-join probe after switching to loopback. The RPCS3 host can then match the probe and the lobby stream to the guest's member slot and send its room status. A recompiled guest and a co-resident RPCS3 host reached the two-player lobby in a live test.
+
+The integration test uses two processes with separate accounts and loopback addresses. It exercises room search, join notifications, local member attribute 0x59, signaling callbacks, mapped and peer addresses, bidirectional datagrams, bidirectional streams, and room exit.
+
+Use a disposable RPCN protocol 32 server directory containing `rpcn.exe` and `cert.pem`. Configure 127.0.0.1 TCP 43133, UDP 3657, account creation, and world 65537 for NPWR04428_00. The test starts and stops the server and creates two accounts in its database. Run from a Windows developer shell with Clang and Python, keeping assertions enabled.
+
+```powershell
+New-Item -ItemType Directory -Force Build/Temp
+clang -std=c11 -Igen gen/config.c gen/rpcn.c gen/rpcn_password.c gen/game_matching.c gen/game_p2p.c tests/p2p-probe.c -o Build/Temp/p2p-probe.exe -lws2_32 -lsecur32 -lcrypt32 -lbcrypt
+python tests/test-p2p.py Build/Temp/http-integration/rpcn Build/Temp/p2p-probe.exe
+python tests/test-p2p.py Build/Temp/http-integration/rpcn Build/Temp/p2p-probe.exe default-mesh
+```
 
 ## Legal
 

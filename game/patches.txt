@@ -1,6 +1,14 @@
+0x000b94c0 0x60840001 replace extern uint32_t ppu_tss_startup_mask(uint32_t); ctx->r[4] = ppu_tss_startup_mask((uint32_t)ctx->r[4] | 1u);
 0x00110cdc 0x4bf979e1 guard if (ppu_acipatch(0)) ctx->r[3]=(uint64_t)1;
 0x00110d80 0x4bf97905 guard if (ppu_acipatch(0)) ctx->r[3]=(uint64_t)1;
 0x00111c80 0x4bfa71bd guard uint32_t _n; if (ppu_acipatch(&_n)) ctx->r[3]=(uint64_t)_n;
 0x00111da4 0x4bfa7109 guard uint32_t _n; if (ppu_acipatch(&_n)) ctx->r[3]=(uint64_t)_n;
 0x00115c04 0x4bf92add guard if (ppu_acipatch(0)) ctx->r[3]=(uint64_t)1;
+0x001b0bbc 0xc3e23498 guard extern int ppu_gcm_extended_frame_rate(void); extern double ppu_ui_frame_step(void); if (ppu_gcm_extended_frame_rate()) ctx->f[31] = (float)(PPU_LFS(base, (uint32_t)(ctx->r[2] + 13464)) * ppu_ui_frame_step());
+0x001d9748 0xe8410028 replace extern void ppu_preload_tss_slot15(PPUContext*, uint8_t*); ctx->r[2] = PPU_LD(base, (uint32_t)(ctx->r[1] + 40)); ppu_preload_tss_slot15(ctx, base);
+0x00203a90 0x38e00002 guard extern int ppu_gcm_extended_frame_rate(void); if (ppu_gcm_extended_frame_rate()) ctx->r[7] = 1;
 0x003ad5ec 0x83630018 replace ctx->r[27] = 0;
+0x008220f8 0x409d0020 guard extern int ppu_gcm_extended_frame_rate(void); if (ppu_gcm_extended_frame_rate()) goto loc_822118;
+0x00822158 0x419d0020 guard extern int ppu_gcm_extended_frame_rate(void); if (ppu_gcm_extended_frame_rate()) goto loc_822178;
+0x008ecb8c 0xec21f82a guard extern int ppu_gcm_extended_frame_rate(void); extern double ppu_ui_frame_step(void); if (ppu_gcm_extended_frame_rate()) ctx->f[1] = (float)(ctx->f[1] + ctx->f[31] * ppu_ui_frame_step());
+0x00aca0b4 0x4806d141 replace extern void ppu_mlaa_submit(PPUContext*, uint8_t*, PPCFunc); ctx->lr = 0xaca0b8ull; ppu_mlaa_submit(ctx, base, sub_b371f4);

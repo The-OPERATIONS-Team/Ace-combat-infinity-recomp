@@ -446,7 +446,7 @@ int main(int argc, char** argv){
         uint32_t entry_opd  = entry_opd_override ? entry_opd_override : (uint32_t)elf.e_entry;
         uint32_t entry_code = elf.r32(entry_opd);
         uint32_t toc        = elf.r32(entry_opd+4) ? elf.r32(entry_opd+4) : m.module_toc;
-        std::string c = "#include \"ppc_decls.h\"\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+        std::string c = "#include \"ppc_decls.h\"\n#include \"config.h\"\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
                         "#ifdef _WIN32\n#include <windows.h>\n#endif\n\n";
         uint64_t elf_fnv = 0xcbf29ce484222325ull;
         {
@@ -491,7 +491,7 @@ static void boot_fail(const char* msg, const char* path){
 }
 
 static FILE* open_eboot(char* used, size_t n){
-  const char* e = getenv("PS3_EBOOT");
+  const char* e = config_get("Game", "Eboot");
   if(e && *e){ snprintf(used, n, "%s", e); return fopen(used, "rb"); }
 #ifdef _WIN32
   char dir[MAX_PATH];
@@ -510,9 +510,10 @@ static FILE* open_eboot(char* used, size_t n){
 }
 
 int main(void){
+  if(!config_load()) return 1;
 #ifdef _WIN32
   uint8_t* base = NULL;
-  if(!getenv("PS3_NOWRITEWATCH")){
+  if(!config_get("Advanced", "NOWRITEWATCH")){
     base = (uint8_t*)VirtualAlloc(NULL, 0x100000000ull,
                                   MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH, PAGE_READWRITE);
     if(base) g_cap_writewatch = 1;

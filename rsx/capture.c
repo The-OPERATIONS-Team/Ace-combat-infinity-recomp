@@ -1,8 +1,10 @@
+#include "config.h"
 #include "capture.h"
 #include "gcm_state.h"
 #include "lz4mini.h"
 #include "mtrace.h"
 #include "ptrace.h"
+#include "vk_present.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -526,7 +528,7 @@ void cap_maybe_start(uint8_t* base, uint64_t mem_size, uint32_t local_ea,
 static DWORD WINAPI cap_hotkey(LPVOID p){
     (void)p;
     int key = VK_F9;
-    { const char* e = getenv("PS3_CAP_KEY");
+    { const char* e = config_advanced("PS3_CAP_KEY");
       if(e){ if((e[0] == 'f' || e[0] == 'F') && e[1]){ int n = atoi(e + 1);
                  if(n >= 1 && n <= 12) key = VK_F1 + n - 1; }
              else { int n = atoi(e); if(n > 0) key = n; } } }
@@ -534,7 +536,7 @@ static DWORD WINAPI cap_hotkey(LPVOID p){
     DWORD last = 0;
     for(;;){
         Sleep(40);
-        if(!(GetAsyncKeyState(key) & 1)) continue;
+        if(!rsxvk_key_pressed(key)) continue;
         DWORD now = GetTickCount();
         if(last && now - last < 500) continue;
         last = now;
@@ -555,17 +557,17 @@ void cap_init(uint8_t* base, uint64_t mem_size){
     g_base = base; g_mem_size = mem_size;
 
     const char* e;
-    if((e = getenv("PS3_CAP_PATH")) && *e) snprintf(g_env_path, sizeof g_env_path, "%s", e);
-    g_env_frames = (e = getenv("PS3_CAP_FRAMES")) ? atol(e) : -1;
+    if((e = config_advanced("PS3_CAP_PATH")) && *e) snprintf(g_env_path, sizeof g_env_path, "%s", e);
+    g_env_frames = (e = config_advanced("PS3_CAP_FRAMES")) ? atol(e) : -1;
     if(g_env_frames <= 0) g_env_frames = -1;
-    g_maxbytes = (uint64_t)((e = getenv("PS3_CAP_MAXMB")) ? atol(e) : 24576) << 20;
+    g_maxbytes = (uint64_t)((e = config_advanced("PS3_CAP_MAXMB")) ? atol(e) : 24576) << 20;
     if(!g_maxbytes) g_maxbytes = ~(uint64_t)0;
-    g_use_lz4   = getenv("PS3_CAP_NOLZ4")   ? 0 : 1;
-    g_use_trace = getenv("PS3_CAP_NOTRACE") ? 0 : 1;
-    g_fullscan_n = (e = getenv("PS3_CAP_FULLSCAN")) ? (uint32_t)atol(e) : 0;
-    g_shadow_cap = (size_t)((e = getenv("PS3_CAP_SHADOWMB")) ? atol(e) : 1024) << 20;
+    g_use_lz4   = config_advanced("PS3_CAP_NOLZ4")   ? 0 : 1;
+    g_use_trace = config_advanced("PS3_CAP_NOTRACE") ? 0 : 1;
+    g_fullscan_n = (e = config_advanced("PS3_CAP_FULLSCAN")) ? (uint32_t)atol(e) : 0;
+    g_shadow_cap = (size_t)((e = config_advanced("PS3_CAP_SHADOWMB")) ? atol(e) : 1024) << 20;
 
-    if(!getenv("PS3_CAP_NOKEY")) CreateThread(0, 0, cap_hotkey, 0, 0, 0);
+    if(!config_advanced("PS3_CAP_NOKEY")) CreateThread(0, 0, cap_hotkey, 0, 0, 0);
     fprintf(stderr, "[CAP] armed: F9 starts/stops a gameplay recording -> %s "
                     "(%s%s)\n", g_env_path,
             g_env_frames > 0 ? "frame-limited" : "unlimited",

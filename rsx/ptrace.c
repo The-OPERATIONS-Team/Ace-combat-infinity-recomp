@@ -1,3 +1,4 @@
+#include "config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,8 +20,8 @@ static PtEv*    g_out;
 static uint32_t g_outcap;
 
 void ptrc_start(void){
-    if(!getenv("PS3_CAP_PTRACE")) return;
-    const char* m = getenv("PS3_CAP_PTMAX");
+    if(!config_advanced("PS3_CAP_PTRACE")) return;
+    const char* m = config_advanced("PS3_CAP_PTMAX");
     if(m && atoi(m) > 0){ g_cap = (uint32_t)atoi(m);
                           if(g_cap > PT_RING) g_cap = PT_RING; }
     LARGE_INTEGER f, q; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q);

@@ -1,3 +1,4 @@
+#include "config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -435,9 +436,9 @@ static void pt_report(uint32_t a, uint32_t b){
     memset(ln,0,sizeof ln); memset(lo,0,sizeof lo); memset(ch,0,sizeof ch);
 
     int yat = 16, pat = 64, cyat = 64;
-    { const char* e = getenv("PS3_SPU_LLYIELD"); if(e) yat  = atoi(e);
-                  e = getenv("PS3_SPU_LLPARK");  if(e) pat  = atoi(e);
-                  e = getenv("PS3_SPU_CHYIELD"); if(e) cyat = atoi(e); }
+    { const char* e = config_advanced("PS3_SPU_LLYIELD"); if(e) yat  = atoi(e);
+                  e = config_advanced("PS3_SPU_LLPARK");  if(e) pat  = atoi(e);
+                  e = config_advanced("PS3_SPU_CHYIELD"); if(e) cyat = atoi(e); }
 
     uint32_t traced = 0;
     for(uint32_t f = a; f <= b; f++){
@@ -818,10 +819,11 @@ static int run_frame(void){
 static int keyhit(int vk){ return (GetAsyncKeyState(vk) & 1) != 0; }
 
 int main(int argc, char** argv){
+    if(!config_load()) return 1;
     g_cap_disable = 1;
-    const char* path = argc > 1 ? argv[1] : getenv("PS3_REPLAY_FILE");
+    const char* path = argc > 1 ? argv[1] : config_advanced("PS3_REPLAY_FILE");
     if(!path || !*path) path = "out/capture.rsxc";
-    const char* range = argc > 2 ? argv[2] : getenv("PS3_REPLAY_RANGE");
+    const char* range = argc > 2 ? argv[2] : config_advanced("PS3_REPLAY_RANGE");
     if(!map_file(path)) return 1;
 
     int v2 = memcmp(g_map, CAP2_MAGIC, 8) == 0;
@@ -902,7 +904,7 @@ int main(int argc, char** argv){
     g_vp_instr_epoch++;
 
     if(!v2){
-        if(!getenv("PS3_RSXSHOT")) _putenv("PS3_RSXSHOT=1");
+        rsxd_set_default_shot_interval(1);
         const uint8_t* p = g_map + off;
         long n = 0, flips = 0;
         while((uint64_t)(p - g_map) + 24 <= g_mapsz && (!v1_nrec || n < (long)v1_nrec)){
@@ -919,7 +921,7 @@ int main(int argc, char** argv){
         }
         fprintf(stderr, "[REPLAY] done: %ld records, %ld flips; see out/rsxshot.bmp\n",
                 n, flips);
-        const char* hold = getenv("PS3_REPLAY_HOLD");
+        const char* hold = config_advanced("PS3_REPLAY_HOLD");
         Sleep(hold ? (DWORD)atoi(hold) : 300);
         return 0;
     }
@@ -959,7 +961,7 @@ int main(int argc, char** argv){
             (double)(g_mapsz - off) / 1048576.0 / (g_nframes ? g_nframes : 1),
             (hdr_flags & 1) ? "write-watch" : "full-compare");
 
-    if(!getenv("PS3_RSXSHOT") && g_nframes <= 2) _putenv("PS3_RSXSHOT=1");
+    if(g_nframes <= 2) rsxd_set_default_shot_interval(1);
 
     uint32_t a = 0, b = g_nframes - 1;
     if(range && *range){
@@ -969,18 +971,18 @@ int main(int argc, char** argv){
                     b = (k == 2 && hi < g_nframes) ? hi : g_nframes - 1;
                     if(b < a) b = a; }
     }
-    int paused = getenv("PS3_REPLAY_PAUSED") ? 1 : 0;
+    int paused = config_advanced("PS3_REPLAY_PAUSED") ? 1 : 0;
     int loop = g_nframes > 2;
-    if(getenv("PS3_REPLAY_LOOP")) loop = 1;
-    if(getenv("PS3_REPLAY_ONCE")) loop = 0;
+    if(config_advanced("PS3_REPLAY_LOOP")) loop = 1;
+    if(config_advanced("PS3_REPLAY_ONCE")) loop = 0;
     double speed = 1.0;
-    { const char* e = getenv("PS3_REPLAY_SPEED"); if(e){ double s = atof(e); if(s >= 0) speed = s; } }
-    g_nundo = (uint32_t)((getenv("PS3_REPLAY_UNDO")
-                          ? atol(getenv("PS3_REPLAY_UNDO")) : 45));
+    { const char* e = config_advanced("PS3_REPLAY_SPEED"); if(e){ double s = atof(e); if(s >= 0) speed = s; } }
+    g_nundo = (uint32_t)((config_advanced("PS3_REPLAY_UNDO")
+                          ? atol(config_advanced("PS3_REPLAY_UNDO")) : 45));
     if(g_nundo > 4096) g_nundo = 4096;
     if(g_nundo) g_undo = (Undo*)calloc(g_nundo, sizeof(Undo));
 
-    { const char* tf = getenv("PS3_REPLAY_TRACEFRAME");
+    { const char* tf = config_advanced("PS3_REPLAY_TRACEFRAME");
       if(tf){
           uint32_t k = (uint32_t)atol(tf);
           if(k >= g_nframes) k = g_nframes - 1;
@@ -990,12 +992,12 @@ int main(int argc, char** argv){
           else fprintf(stderr, "[TRACE] frame %u has no machine trace\n", k);
       } }
 
-    { const char* rep = getenv("PS3_REPLAY_REPORT");
-      if(rep || getenv("PS3_REPLAY_NOPLAY") || getenv("PS3_REPLAY_POLLREPORT")){
-          if(rep || getenv("PS3_REPLAY_NOPLAY")) mt_report(a, b, rep);
-          if(getenv("PS3_REPLAY_POLLREPORT") || getenv("PS3_REPLAY_NOPLAY"))
+    { const char* rep = config_advanced("PS3_REPLAY_REPORT");
+      if(rep || config_advanced("PS3_REPLAY_NOPLAY") || config_advanced("PS3_REPLAY_POLLREPORT")){
+          if(rep || config_advanced("PS3_REPLAY_NOPLAY")) mt_report(a, b, rep);
+          if(config_advanced("PS3_REPLAY_POLLREPORT") || config_advanced("PS3_REPLAY_NOPLAY"))
               pt_report(a, b);
-          if(getenv("PS3_REPLAY_NOPLAY")) return 0;
+          if(config_advanced("PS3_REPLAY_NOPLAY")) return 0;
       } }
 
     fprintf(stderr,
@@ -1096,7 +1098,7 @@ int main(int argc, char** argv){
 
     fprintf(stderr, "[REPLAY] stopped at frame %u after %ld pass%s\n",
             g_pos, loops, loops == 1 ? "" : "es");
-    const char* hold = getenv("PS3_REPLAY_HOLD");
+    const char* hold = config_advanced("PS3_REPLAY_HOLD");
     Sleep(hold ? (DWORD)atoi(hold) : 300);
     return 0;
 }

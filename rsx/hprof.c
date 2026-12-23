@@ -1,4 +1,6 @@
+#include "config.h"
 #include "hprof.h"
+#include "vk_present.h"
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -515,7 +517,7 @@ static LONGLONG tick_early(LONGLONG qfreq){
 }
 
 static int poll_toggle(void){
-    int toggle=(GetAsyncKeyState(g_key)&1)!=0;
+    int toggle=rsxvk_key_pressed(g_key);
     if(!toggle){ FILE* t=fopen("prof.on","rb"); if(t){ fclose(t); remove("prof.on"); toggle=1; } }
     return toggle;
 }
@@ -587,12 +589,12 @@ static DWORD WINAPI prof_main(LPVOID p){
 }
 
 void hprof_init(HprofLabeler labeler){
-    const char* e=getenv("PS3_PROF");
+    const char* e=config_advanced("PS3_PROF");
     if(!e || !*e || (e[0]=='0'&&!e[1])) return;
     int v=atoi(e); g_auto_s = v>=2 ? v : 0;
-    const char* h=getenv("PS3_PROF_HZ"); if(h){ int x=atoi(h); if(x>=50&&x<=4000) g_hz=x; }
-    g_all_threads = getenv("PS3_PROF_ALL")!=NULL;
-    const char* k=getenv("PS3_PROF_KEY");
+    const char* h=config_advanced("PS3_PROF_HZ"); if(h){ int x=atoi(h); if(x>=50&&x<=4000) g_hz=x; }
+    g_all_threads = config_advanced("PS3_PROF_ALL")!=NULL;
+    const char* k=config_advanced("PS3_PROF_KEY");
     if(k){ if((k[0]=='f'||k[0]=='F')&&k[1]){ int n=atoi(k+1); if(n>=1&&n<=12) g_key=VK_F1+n-1; }
            else { int n=atoi(k); if(n>0) g_key=n; } }
     g_labeler=labeler;
@@ -609,6 +611,6 @@ void hprof_init(HprofLabeler labeler){
     waits_init();
     CreateThread(NULL,0,prof_main,NULL,0,NULL);
     if(g_auto_s) fprintf(stderr,"[PROF] sampling at %d Hz, a report every %d s into out/prof_*.txt\n",g_hz,g_auto_s);
-    else fprintf(stderr,"[PROF] armed (%d Hz): F7 (read globally, any window has focus) or a prof.on file in the cwd starts a window, "
+    else fprintf(stderr,"[PROF] armed (%d Hz): F7 in the game window or a prof.on file in the cwd starts a window, "
                         "F7 again writes out/prof_*.txt\n",g_hz);
 }

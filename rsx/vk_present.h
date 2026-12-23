@@ -14,6 +14,7 @@ void rsxvk_pump_tick(void);
 void rsxvk_set_title(const char* s);
 
 int rsxvk_has_focus(void);
+int rsxvk_key_pressed(int key);
 
 typedef struct {
     uint16_t d1, d2;
@@ -31,6 +32,7 @@ int rsxvk_have_mirror_clamp(void);
 #ifdef VK_VERSION_1_0
 VkDevice          rsxvk_device(void);
 VkPhysicalDevice  rsxvk_phys(void);
+float             rsxvk_point_size_max(void);
 VkQueue           rsxvk_queue(void);
 uint32_t          rsxvk_qfam(void);
 void rsxvk_present_image(VkImage img, uint32_t w, uint32_t h);

@@ -1,3 +1,4 @@
+#include "config.h"
 #include "spu_runtime.h"
 #include "ppu_runtime.h"
 #include "statecap.h"
@@ -202,7 +203,7 @@ uint32_t ppu_lwarx(PPUContext* ctx, uint8_t* base, uint32_t ea){
     AtomStripe* st = atom_stripe(ea);
     uint32_t raw; LONG s;
     do { s = atom_seq_even(st); memcpy(&raw, base+ea, 4); } while(!atom_seq_same(st, s));
-    ctx->reserve_addr=ea; ctx->reserve_value=raw; ctx->reserve_valid=1;
+    ctx->reserve_addr=ea; ctx->reserve_seq=s; ctx->reserve_value=raw; ctx->reserve_valid=1;
     return __builtin_bswap32(raw);
 }
 uint64_t ppu_ldarx(PPUContext* ctx, uint8_t* base, uint32_t ea){
@@ -210,15 +211,21 @@ uint64_t ppu_ldarx(PPUContext* ctx, uint8_t* base, uint32_t ea){
     AtomStripe* st = atom_stripe(ea);
     uint64_t raw; LONG s;
     do { s = atom_seq_even(st); memcpy(&raw, base+ea, 8); } while(!atom_seq_same(st, s));
-    ctx->reserve_addr=ea; ctx->reserve_value=raw; ctx->reserve_valid=1;
+    ctx->reserve_addr=ea; ctx->reserve_seq=s; ctx->reserve_value=raw; ctx->reserve_valid=1;
     return __builtin_bswap64(raw);
+}
+/* SPURS reads several masks in one 128-byte reservation. An SPU can change
+   a neighboring mask without changing the conditional store's target word.
+   A stripe collision may also force a harmless guest retry. */
+static int ppu_reservation_matches(const PPUContext* ctx, AtomStripe* st, uint32_t ea){
+    return ctx->reserve_valid && ctx->reserve_addr==ea && atom_seq_same(st,ctx->reserve_seq);
 }
 void ppu_stwcx(PPUContext* ctx, uint8_t* base, uint32_t ea, uint32_t v){
     atomic_lock_init();
     int ok=0;
     AtomStripe* st = atom_stripe(ea);
     AcquireSRWLockExclusive(&st->lk);
-    if(ctx->reserve_valid){
+    if(ppu_reservation_matches(ctx,st,ea)){
         uint32_t cur; memcpy(&cur, base+ea, 4);
         if(cur==(uint32_t)ctx->reserve_value){ uint32_t want=__builtin_bswap32(v);
             atom_write_begin(st); memcpy(base+ea,&want,4); atom_write_end(st); ok=1; }
@@ -232,7 +239,7 @@ void ppu_stdcx(PPUContext* ctx, uint8_t* base, uint32_t ea, uint64_t v){
     int ok=0;
     AtomStripe* st = atom_stripe(ea);
     AcquireSRWLockExclusive(&st->lk);
-    if(ctx->reserve_valid){
+    if(ppu_reservation_matches(ctx,st,ea)){
         uint64_t cur; memcpy(&cur, base+ea, 8);
         if(cur==ctx->reserve_value){ uint64_t want=__builtin_bswap64(v);
             atom_write_begin(st); memcpy(base+ea,&want,8); atom_write_end(st); ok=1; }
@@ -256,12 +263,12 @@ static void spu_poll_read(SpuThread* t, uint32_t ea, uint32_t sz){
     static int rate = -1, pyield = -1, wait_us;
     static int64_t qpf;
     if(nopace < 0){
-        nopace = getenv("PS3_SPU_NOPACE") ? 1 : 0;
-        const char* r = getenv("PS3_SPU_POLLRATE");
+        nopace = config_advanced("PS3_SPU_NOPACE") ? 1 : 0;
+        const char* r = config_advanced("PS3_SPU_POLLRATE");
         rate = (r && atoi(r) > 0) ? atoi(r) : POLL_RATE;
-        r = getenv("PS3_SPU_POLLWAIT_US");
+        r = config_advanced("PS3_SPU_POLLWAIT_US");
         wait_us = (r && atoi(r) > 0) ? atoi(r) : POLL_WAIT_US;
-        pyield = getenv("PS3_SPU_POLLYIELD") ? 1 : 0;
+        pyield = config_advanced("PS3_SPU_POLLYIELD") ? 1 : 0;
         LARGE_INTEGER f; QueryPerformanceFrequency(&f); qpf = f.QuadPart;
     }
     if(nopace) return;
@@ -281,11 +288,11 @@ static void spu_poll_read(SpuThread* t, uint32_t ea, uint32_t sz){
 
 static void lswatch(SpuThread* t, uint32_t op, uint32_t lsa, uint32_t ea, uint32_t sz){
     static uint32_t lo, hi; static int init, save, quiet;
-    if(!init){ init=1; const char* e=getenv("PS3_LSWATCH");
+    if(!init){ init=1; const char* e=config_advanced("PS3_LSWATCH");
         if(e){ unsigned a=0,b=0; sscanf(e,"%x:%x",&a,&b); lo=a; hi=b;
                fprintf(stderr,"[LSWATCH] armed [0x%x,0x%x)\n",lo,hi); }
-        save=getenv("PS3_LSWATCH_SAVE")?1:0;
-        quiet=getenv("PS3_LSWATCH_QUIET")?1:0; }
+        save=config_advanced("PS3_LSWATCH_SAVE")?1:0;
+        quiet=config_advanced("PS3_LSWATCH_QUIET")?1:0; }
     if(hi<=lo || lsa>=hi || lsa+sz<=lo || !sz) return;
     const uint8_t* s = (op & 0x40) ? g_main+ea : t->ls+lsa;
     if(!quiet)
@@ -316,7 +323,7 @@ static void lswatch(SpuThread* t, uint32_t op, uint32_t lsa, uint32_t ea, uint32
 static uint32_t g_tbl_lo, g_tbl_hi;
 static void tbl_init(void){
     static int init; if(init) return; init=1;
-    const char* e=getenv("PS3_TBLWATCH"); if(!e) return;
+    const char* e=config_advanced("PS3_TBLWATCH"); if(!e) return;
     unsigned a=0,b=0; sscanf(e,"%x:%x",&a,&b);
     if(b>a){ g_tbl_lo=a; g_tbl_hi=b;
              fprintf(stderr,"[TBLW] spu-side armed [0x%x,0x%x)\n",a,b); }
@@ -360,7 +367,7 @@ static void tbl_get(SpuThread* t, const char* kind, uint32_t ea, uint32_t sz){
 
 static int mfc_drop(uint32_t ea, uint32_t sz){
     static uint32_t dlo=0, dhi=0; static int init=-1;
-    if(init<0){ const char* e=getenv("PS3_MFCDROP");
+    if(init<0){ const char* e=config_advanced("PS3_MFCDROP");
         init = (e && sscanf(e,"%x:%x",&dlo,&dhi)==2) ? 1 : 0;
         if(init) fprintf(stderr,"[MFCDROP] armed [0x%x,0x%x)\n",dlo,dhi); }
     if(init && ea<dhi && ea+sz>dlo){
@@ -403,7 +410,7 @@ static void mfc_anom(SpuThread* t, int kind, uint32_t op, uint32_t lsa, uint32_t
                 g_mfc_anom_name[kind], op, lsa, ea, sz, t->ctx.pc, t->slot, k);
 }
 static void mfc_census(SpuThread* t, uint32_t op, uint32_t lsa, uint32_t ea, uint32_t sz){
-    if(g_mfccensus < 0) g_mfccensus = getenv("PS3_MFCCENSUS") ? 1 : 0;
+    if(g_mfccensus < 0) g_mfccensus = config_advanced("PS3_MFCCENSUS") ? 1 : 0;
     if(!g_mfccensus) return;
     InterlockedIncrement(&g_mfc_opn[op & 0xff]);
     int kind = mfc_kind((uint8_t)op);
@@ -430,7 +437,7 @@ static void mfc_census(SpuThread* t, uint32_t op, uint32_t lsa, uint32_t ea, uin
 
 static int mfc_list_old(void){
     static int old = -1;
-    if(old < 0) old = getenv("PS3_MFCLIST_OLD") ? 1 : 0;
+    if(old < 0) old = config_advanced("PS3_MFCLIST_OLD") ? 1 : 0;
     return old;
 }
 static void mfc_list_run(SpuThread* t){
@@ -458,7 +465,7 @@ static void mfc_list_run(SpuThread* t){
             if(get) memcpy(t->ls+cur_ls, g_main+eal, esz);
             else{
                 static uint32_t wlo2=0, whi2=0; static int init2;
-                if(!init2){ init2=1; const char* e=getenv("PS3_MFCWATCH");
+                if(!init2){ init2=1; const char* e=config_advanced("PS3_MFCWATCH");
                            if(e){ unsigned a=0,b=0; sscanf(e,"%x:%x",&a,&b); wlo2=a; whi2=b; } }
                 if(whi2>wlo2 && eal<whi2 && eal+esz>wlo2)
                     fprintf(stderr,"[MFCWATCH] %lu PUTL ea=0x%x sz=0x%x ls=0x%x pc=0x%x\n",
@@ -491,8 +498,8 @@ static void mfc_do(SpuThread* t, uint32_t cmd){
     uint32_t sz  = t->mfc_size;
     uint8_t  op  = (uint8_t)cmd;
     static int mon = -1;
-    if(mon < 0){ const char* rg=getenv("PS3_ROGUARD");
-                 mon = (getenv("PS3_SPUMON")||getenv("PS3_MFCWATCH")||
+    if(mon < 0){ const char* rg=config_advanced("PS3_ROGUARD");
+                 mon = (config_advanced("PS3_SPUMON")||config_advanced("PS3_MFCWATCH")||
                         !(rg && rg[0]=='0')) ? 1 : 0; }
     if(mon){ uint32_t k = t->mfc_ring_n++ & 31;
       t->mfc_ring[k].op=op; t->mfc_ring[k].ea=ea; t->mfc_ring[k].sz=sz; t->mfc_ring[k].lsa=lsa; }
@@ -519,7 +526,7 @@ static void mfc_do(SpuThread* t, uint32_t cmd){
             return;
         }
         static int spumon = -1;
-        if(spumon < 0) spumon = getenv("PS3_SPUMON") ? 1 : 0;
+        if(spumon < 0) spumon = config_advanced("PS3_SPUMON") ? 1 : 0;
         if(spumon){
           static uint32_t seen[64]; static volatile long cnt[64]; static int ns=0;
           static volatile long total; static DWORD last_tick;
@@ -541,11 +548,11 @@ static void mfc_do(SpuThread* t, uint32_t cmd){
           seen = lockline_snapshot(t, st, cea, lsl);
           spuprof_lock(tl); }
         { static int yat=-1, pat, park_us;
-          if(yat<0){ const char* e=getenv("PS3_SPU_LLYIELD");
+          if(yat<0){ const char* e=config_advanced("PS3_SPU_LLYIELD");
                      yat = e ? atoi(e) : 16;
-                     e = getenv("PS3_SPU_LLPARK");
+                     e = config_advanced("PS3_SPU_LLPARK");
                      pat = e ? atoi(e) : 64;
-                     e = getenv("PS3_SPU_LLPARK_US");
+                     e = config_advanced("PS3_SPU_LLPARK_US");
                      park_us = (e && atoi(e) > 0) ? atoi(e) : 1000; }
           uint64_t tag = spd_tag128(lsl);
           uint32_t idle = spd_ll_new(&t->ll, cea, tag);
@@ -592,7 +599,7 @@ static void mfc_do(SpuThread* t, uint32_t cmd){
         t->resv_valid = 0;
         if(ok){ lockline_lost(cea, t); lockline_wake(cea); }
         { static int spumon2 = -1;
-          if(spumon2 < 0) spumon2 = getenv("PS3_SPUMON") ? 1 : 0;
+          if(spumon2 < 0) spumon2 = config_advanced("PS3_SPUMON") ? 1 : 0;
           if(spumon2){ static volatile long n; long k=InterlockedIncrement(&n);
             if(k<=32||k%20000000==0) fprintf(stderr,"[PUTLLC] ea=0x%x ok=%d (n=%ld)\n",cea,ok,k); } }
         if(cea+128>g_mainsz){
@@ -665,7 +672,7 @@ static void mfc_do(SpuThread* t, uint32_t cmd){
     }
     {
         static uint32_t wlo=0, whi=0; static int init;
-        if(!init){ init=1; const char* e=getenv("PS3_MFCWATCH");
+        if(!init){ init=1; const char* e=config_advanced("PS3_MFCWATCH");
                    if(e){ unsigned a=0,b=0; sscanf(e,"%x:%x",&a,&b); wlo=a; whi=b;
                           fprintf(stderr,"[MFCWATCH] armed [0x%x,0x%x)\n",wlo,whi); } }
         if(whi>wlo && !get && ea<whi && ea+sz>wlo){
@@ -746,7 +753,7 @@ static void mfc_do(SpuThread* t, uint32_t cmd){
                                 get?"get":"put",lsa,ea,sz);
     }
     { static int pw=-2;
-      if(pw==-2){ pw = getenv("PS3_SPU_POSTWATCH") ? 0 : -1; }
+      if(pw==-2){ pw = config_advanced("PS3_SPU_POSTWATCH") ? 0 : -1; }
       if(pw>=0 && pw<48 && ea+sz>0x30400280u && ea<0x306DA480u){
           const uint8_t* d = get ? g_main+ea : t->ls+lsa;
           fprintf(stderr,"[SPU-POST] %s ls=0x%x ea=0x%x sz=0x%x data=%02x%02x%02x%02x%02x%02x%02x%02x\n",
@@ -826,8 +833,8 @@ uint32_t spu_rchcnt(SPUContext* c, uint32_t ch){
     SpuThread* t = self(c);
     uint32_t v = rchcnt_now(t, ch);
     static int yat=-1, pat;
-    if(yat<0){ const char* e=getenv("PS3_SPU_CHYIELD"); yat = e ? atoi(e) : 64;
-               e = getenv("PS3_SPU_CHPARK");            pat = e ? atoi(e) : 512; }
+    if(yat<0){ const char* e=config_advanced("PS3_SPU_CHYIELD"); yat = e ? atoi(e) : 64;
+               e = config_advanced("PS3_SPU_CHPARK");            pat = e ? atoi(e) : 512; }
     PTRC(t->slot, PT_RCHCNT, ch, v);
     if(yat<=0 || !spd_ch_blocking(ch)) return v;
     uint32_t streak = spd_ch(&t->rc, ch, v);
@@ -939,7 +946,7 @@ static void spuprof_init(void){
     g_spup_freq=(double)f.QuadPart;
     LARGE_INTEGER q; QueryPerformanceCounter(&q);
     InterlockedCompareExchange64(&g_spup_w0,q.QuadPart,0);
-    g_spup_print=getenv("PS3_SPUPROF")?1:0;
+    g_spup_print=config_advanced("PS3_SPUPROF")?1:0;
     g_spup_on=(g_spup_print||g_spup_force)?1:0;
 }
 static uint64_t spuprof_now(void){
@@ -1084,7 +1091,7 @@ static void spin_dump(SpuThread* t);
 static void spu_thread_prio(void){
     static int prio = -99;
     if(prio == -99){
-        const char* e = getenv("PS3_SPU_PRIO");
+        const char* e = config_advanced("PS3_SPU_PRIO");
         prio = e ? atoi(e) : THREAD_PRIORITY_BELOW_NORMAL;
     }
     if(prio) SetThreadPriority(GetCurrentThread(), prio);
@@ -1096,11 +1103,11 @@ static DWORD WINAPI spu_thread_main(LPVOID p){
     spuprof_init();
     SpuBodyFn fn = t->run;
     static uint32_t tr_lo, tr_hi; static int tr_init;
-    if(!tr_init){ tr_init=1; const char* e=getenv("PS3_SPUTRANS");
+    if(!tr_init){ tr_init=1; const char* e=config_advanced("PS3_SPUTRANS");
         if(e){ unsigned a=0,b=0; sscanf(e,"%x:%x",&a,&b); tr_lo=a; tr_hi=b;
                fprintf(stderr,"[SPUTRANS] armed [0x%x,0x%x)\n",a,b); } }
     static int sd_init;
-    if(!sd_init){ sd_init=1; const char* e=getenv("PS3_SPINDUMP");
+    if(!sd_init){ sd_init=1; const char* e=config_advanced("PS3_SPINDUMP");
         if(e){ unsigned a=0,b=256; sscanf(e,"%x:%u",&a,&b);
                g_spindump_pc=a; g_spindump_cnt=b?b:256;
                fprintf(stderr,"[SPINDUMP] armed pc=0x%x count=%u\n",a,g_spindump_cnt); } }
@@ -1118,7 +1125,7 @@ static DWORD WINAPI spu_thread_main(LPVOID p){
                     (unsigned long)GetTickCount(),(void*)t,from,t->ctx.pc,t->ctx.r[0].w[0]);
         {
             static int jqt = -1;
-            if (jqt < 0) jqt = getenv("PS3_JQTRACE") ? 1 : 0;
+            if (jqt < 0) jqt = config_advanced("PS3_JQTRACE") ? 1 : 0;
             if (jqt && GetTickCount() < spu_trace_until && g_jqt_n < 2000000){
                 InterlockedIncrement(&g_jqt_n);
                 fprintf(stderr,"[JQT] %lu t=%p %x->%x lr=%x r3=%x_%x r4=%x_%x r5=%x_%x\n",
@@ -1137,7 +1144,7 @@ static DWORD WINAPI spu_thread_main(LPVOID p){
         }
         if (!t->running) break;
         static int spudisp = -1;
-        if (spudisp < 0) spudisp = getenv("PS3_SPUDISP") ? 1 : 0;
+        if (spudisp < 0) spudisp = config_advanced("PS3_SPUDISP") ? 1 : 0;
         if (spudisp && t->ctx.pc==0x4c00){
             static volatile long n; long k=InterlockedIncrement(&n);
             if (k<200 || k%200==0)
@@ -1213,7 +1220,7 @@ static void spin_dump(SpuThread* t){
 static DWORD WINAPI spu_monitor(LPVOID p){
     (void)p;
     static uint32_t sdump_ea; static int sdump_init;
-    if(!sdump_init){ sdump_init=1; const char* e=getenv("PS3_SPURSDUMP");
+    if(!sdump_init){ sdump_init=1; const char* e=config_advanced("PS3_SPURSDUMP");
         if(e){ sdump_ea=(uint32_t)strtoul(e,0,16);
                fprintf(stderr,"[SPURSDUMP] armed ea=0x%x\n",sdump_ea); } }
     for(;;){ Sleep(5000);
@@ -1279,7 +1286,7 @@ SpuThread* spu_thread_alloc(void){
                                     TIMER_ALL_ACCESS);
     { long i=InterlockedIncrement(&g_all_n)-1; if(i<16) g_all_thr[i]=t;
       t->slot = (uint32_t)i;
-      if(i==0 && getenv("PS3_SPUMON")) CreateThread(0,0,spu_monitor,0,0,0); }
+      if(i==0 && config_advanced("PS3_SPUMON")) CreateThread(0,0,spu_monitor,0,0,0); }
     return t;
 }
 void spu_thread_write_ls(SpuThread* t, uint32_t lsaddr, const void* src, uint32_t n){

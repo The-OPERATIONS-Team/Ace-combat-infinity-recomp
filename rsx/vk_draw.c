@@ -1,3 +1,4 @@
+#include "config.h"
 #include "vk_draw.h"
 #include <vulkan/vulkan.h>
 #include "vk_present.h"
@@ -33,7 +34,7 @@ static int g_dpfpstruct;
 static uint32_t g_dpvhi, g_dpihi, g_dpuhi, g_dpthi;
 static int g_dprof=-1;
 static int dprof_on(void){
-    if(g_dprof<0) g_dprof=(getenv("PS3_RSX_DRAWPROF")||getenv("PS3_BENCH"))?1:0;
+    if(g_dprof<0) g_dprof=(config_advanced("PS3_RSX_DRAWPROF")||config_advanced("PS3_BENCH"))?1:0;
     return g_dprof;
 }
 static uint64_t dp_now(void){
@@ -47,6 +48,11 @@ static uint32_t  g_local_ea, g_local_size;
 static uint64_t  g_mem_size;
 static uint32_t (*g_ioff2ea)(uint32_t);
 int g_shot_req;
+static int g_default_shot_interval;
+
+void rsxd_set_default_shot_interval(int interval){
+    g_default_shot_interval=interval;
+}
 
 static VkDevice g_dev; static VkPhysicalDevice g_phys; static VkQueue g_q;
 static VkCommandPool g_pool; static VkCommandBuffer g_cmd;
@@ -67,8 +73,8 @@ static int g_tstage_slot=-1; static uint64_t g_tstage_seq;
 static VkQueryPool g_qpool;
 static int g_up=0;
 static int rsxd_diag_on(const char* on, const char* off){
-    if(getenv(off)) return 0;
-    return (getenv(on) || getenv("PS3_RSX_DIAG")) ? 1 : 0;
+    if(config_advanced(off)) return 0;
+    return (config_advanced(on) || config_advanced("PS3_RSX_DIAG")) ? 1 : 0;
 }
 static int g_in_rp=0;
 static VkRenderPass g_rp;
@@ -104,6 +110,7 @@ static VkBuffer g_ptbuf; static VkDeviceMemory g_ptmem; static uint8_t* g_ptptr;
 
 typedef struct {
     uint32_t ea, w, h;
+    uint32_t gpu_w, gpu_h;
     VkImage img; VkDeviceMemory mem; VkImageView view;
     VkImage z;   VkDeviceMemory zmem; VkImageView zview;
     uint32_t zea, zpitch;
@@ -118,6 +125,39 @@ typedef struct {
 #define NSURF 96
 static Surf g_surf[NSURF];
 static uint64_t g_frame;
+static float g_render_scale=1.0f;
+static float g_point_size_limit;
+static uint32_t g_render_limit_w, g_render_limit_h;
+
+/* Round both edges in the same coordinate system, including for split blits. */
+static uint32_t scale_edge(uint32_t edge, uint32_t guest_size, uint32_t gpu_size){
+    return (uint32_t)(((uint64_t)edge*gpu_size + guest_size/2)/guest_size);
+}
+
+static VkRect2D surf_rect(const Surf* s, uint32_t x, uint32_t y, uint32_t w, uint32_t h){
+    uint32_t x0=scale_edge(x,s->w,s->gpu_w), x1=scale_edge(x+w,s->w,s->gpu_w);
+    uint32_t y0=scale_edge(y,s->h,s->gpu_h), y1=scale_edge(y+h,s->h,s->gpu_h);
+    return (VkRect2D){{(int32_t)x0,(int32_t)y0},{x1-x0,y1-y0}};
+}
+
+static uint32_t min_u32(uint32_t a, uint32_t b){
+    return a<b?a:b;
+}
+
+static void init_render_scale(const VkPhysicalDeviceLimits* limits){
+    const char* value=config_get("Video","RenderScale");
+    if(value){
+        char* end;
+        float scale=strtof(value,&end);
+        if(end!=value&&!*end&&scale>=1.0f&&scale<=3.0f) g_render_scale=scale;
+        else fprintf(stderr,"[RSXD] RenderScale must be between 1 and 3. Using 1x.\n");
+    }
+    g_render_limit_w=min_u32(min_u32(limits->maxFramebufferWidth,limits->maxImageDimension2D),
+                             limits->maxViewportDimensions[0]);
+    g_render_limit_h=min_u32(min_u32(limits->maxFramebufferHeight,limits->maxImageDimension2D),
+                             limits->maxViewportDimensions[1]);
+    if(g_render_scale!=1.0f) fprintf(stderr,"[RSXD] render scale %.3gx\n",g_render_scale);
+}
 #define NSURFH 256
 static int g_surfhead[NSURFH];
 static uint32_t surf_hkey(uint32_t ea){
@@ -227,7 +267,7 @@ static void write_bmp(const char* path, const void* bgra, uint32_t w, uint32_t h
 }
 static float zbias_scale(void){
     static float s=-1.0f;
-    if(s<0.0f){ const char* e=getenv("PS3_RSX_ZBIAS"); s=e?(float)atof(e):1.0f; }
+    if(s<0.0f){ const char* e=config_advanced("PS3_RSX_ZBIAS"); s=e?(float)atof(e):1.0f; }
     return s;
 }
 static uint32_t rd32(uint32_t ea){
@@ -352,6 +392,14 @@ static int draw_up(void){
     g_up=-1;
     g_dev=rsxvk_device(); g_phys=rsxvk_phys(); g_q=rsxvk_queue();
     VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(g_phys,&pp);
+    init_render_scale(&pp.limits);
+    g_point_size_limit=rsxvk_point_size_max();
+    const char* point_cap=config_advanced("PS3_RSX_PSIZEMAX");
+    if(point_cap){
+        char* end;
+        float cap=strtof(point_cap,&end);
+        if(!*end && cap>=1.0f && cap<g_point_size_limit) g_point_size_limit=cap;
+    }
     g_ubo_align=(uint32_t)pp.limits.minUniformBufferOffsetAlignment;
     if(g_ubo_align<16) g_ubo_align=16;
 
@@ -436,7 +484,7 @@ static int draw_up(void){
         .addressModeW=VK_SAMPLER_ADDRESS_MODE_REPEAT,
         .maxLod=VK_LOD_CLAMP_NONE};
     if(vkCreateSampler(g_dev,&sci,NULL,&g_sampler)) return 0;
-    if(!getenv("PS3_RSX_VTEXLINEAR")){
+    if(!config_advanced("PS3_RSX_VTEXLINEAR")){
         VkSamplerCreateInfo vsci={.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter=VK_FILTER_NEAREST,.minFilter=VK_FILTER_NEAREST,
             .mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -464,7 +512,7 @@ static int draw_up(void){
     }
     g_texscratch=malloc((size_t)4096*4096*4);
     if(!g_texscratch) return 0;
-    if(getenv("PS3_RSX_PIXTRACE")){
+    if(config_advanced("PS3_RSX_PIXTRACE")){
         if(!make_buf(PTBUF_CAP,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                      &g_ptbuf,&g_ptmem,&g_ptptr)) return 0;
         memset(g_ptptr,0,PTBUF_CAP);
@@ -564,7 +612,7 @@ static int g_nq;
 static struct { uint32_t ea, zea, nf, nv, zmask, zfunc, serial; } g_qinfo[NQUERY];
 static int qprobe_on(void){
     static int on=-1;
-    if(on<0) on=getenv("PS3_RSX_QPROBE")?1:0;
+    if(on<0) on=config_advanced("PS3_RSX_QPROBE")?1:0;
     return on&&g_qpool;
 }
 static void qprobe_flush(void){
@@ -683,6 +731,7 @@ static int make_img_mip(uint32_t w, uint32_t h, uint32_t nmip, VkFormat fmt,
         .allocationSize=mr.size,.memoryTypeIndex=mt};
     if(vkAllocateMemory(g_dev,&mai,NULL,mem)) return 0;
     if(vkBindImageMemory(g_dev,*img,*mem,0)) return 0;
+    if(!view) return 1;
     VkImageViewCreateInfo vci={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image=*img,.viewType=VK_IMAGE_VIEW_TYPE_2D,.format=fmt,
         .subresourceRange={aspect,0,nmip,0,1}};
@@ -727,6 +776,39 @@ static int make_img_tex(uint32_t w, uint32_t h, uint32_t d, uint32_t nmip,
     return 1;
 }
 
+static void surf_release(Surf* s){
+    vkDestroyFramebuffer(g_dev,s->fb,NULL);
+    vkDestroyImageView(g_dev,s->view,NULL);
+    vkDestroyImage(g_dev,s->img,NULL);
+    vkFreeMemory(g_dev,s->mem,NULL);
+    vkDestroyImageView(g_dev,s->zview,NULL);
+    vkDestroyImage(g_dev,s->z,NULL);
+    vkFreeMemory(g_dev,s->zmem,NULL);
+    memset(s,0,sizeof *s);
+}
+
+static int surf_create(Surf* s, uint32_t w, uint32_t h, int isf){
+    if(!make_img(w,h,isf?VK_FORMAT_R32G32B32A32_SFLOAT:VK_FORMAT_B8G8R8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT,&s->img,&s->mem,&s->view)) goto fail;
+    if(!make_img(w,h,VK_FORMAT_D32_SFLOAT,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        VK_IMAGE_ASPECT_DEPTH_BIT,&s->z,&s->zmem,&s->zview)) goto fail;
+    VkImageView att[2]={s->view,s->zview};
+    VkFramebufferCreateInfo fci={.sType=VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass=isf?g_rpf:g_rp,.attachmentCount=2,.pAttachments=att,
+        .width=w,.height=h,.layers=1};
+    if(vkCreateFramebuffer(g_dev,&fci,NULL,&s->fb)) goto fail;
+    s->gpu_w=w;
+    s->gpu_h=h;
+    return 1;
+fail:
+    surf_release(s);
+    return 0;
+}
+
 static Surf* surf_get(uint32_t ea, uint32_t w, uint32_t h){
     for(int sl=g_surfhead[surf_hkey(ea)]; sl; sl=g_surf[sl-1].hnext){
         Surf* s=&g_surf[sl-1];
@@ -750,34 +832,34 @@ static Surf* surf_get(uint32_t ea, uint32_t w, uint32_t h){
                     (unsigned long long)best->last_frame,
                     (unsigned long long)g_frame,ea,w,h); }
         cmd_submit();
-        vkDestroyFramebuffer(g_dev,best->fb,NULL);
-        vkDestroyImageView(g_dev,best->view,NULL); vkDestroyImage(g_dev,best->img,NULL);
-        vkFreeMemory(g_dev,best->mem,NULL);
-        vkDestroyImageView(g_dev,best->zview,NULL); vkDestroyImage(g_dev,best->z,NULL);
-        vkFreeMemory(g_dev,best->zmem,NULL);
         surf_unlink(best);
-        memset(best,0,sizeof *best);
+        surf_release(best);
     }
     uint32_t sfmt=g_rsx.surface_format&0x1f;
     int isf=(sfmt==0xb||sfmt==0xc||sfmt==0xd);
-    if(!make_img(w,h,isf?VK_FORMAT_R32G32B32A32_SFLOAT:VK_FORMAT_B8G8R8A8_UNORM,
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,
-        VK_IMAGE_ASPECT_COLOR_BIT,&best->img,&best->mem,&best->view)) return 0;
-    if(!make_img(w,h,VK_FORMAT_D32_SFLOAT,
-        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,
-        VK_IMAGE_ASPECT_DEPTH_BIT,&best->z,&best->zmem,&best->zview)) return 0;
-    VkImageView att[2]={best->view,best->zview};
-    VkFramebufferCreateInfo fci={.sType=VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-        .renderPass=isf?g_rpf:g_rp,.attachmentCount=2,.pAttachments=att,
-        .width=w,.height=h,.layers=1};
-    if(vkCreateFramebuffer(g_dev,&fci,NULL,&best->fb)) return 0;
+    /* Guest main memory and small/float results can be read directly by the
+       CPU and SPUs. Keep their native extent, including the MLAA input. */
+    int local=ea>=g_local_ea&&(uint64_t)ea-g_local_ea<g_local_size;
+    if(g_render_scale>1.0f&&local&&!isf&&(w>128||h>128)){
+        uint32_t gpu_w=(uint32_t)(w*g_render_scale+0.5f);
+        uint32_t gpu_h=(uint32_t)(h*g_render_scale+0.5f);
+        if(gpu_w<=g_render_limit_w&&gpu_h<=g_render_limit_h)
+            surf_create(best,gpu_w,gpu_h,isf);
+        if(!best->img)
+            fprintf(stderr,"[RSXD] scaled RT 0x%x %ux%u unavailable; using %ux%u\n",
+                    ea,gpu_w,gpu_h,w,h);
+    }
+    if(!best->img&&!surf_create(best,w,h,isf)) return 0;
     best->ea=ea; best->w=w; best->h=h; best->isf=isf;
     best->inited=0; best->last_frame=g_frame;
     best->zfloat=1;
     surf_link(best);
-    fprintf(stderr,"[RSXD] RT ea=0x%x %ux%u sfmt=0x%x%s\n",ea,w,h,sfmt,
-            isf?" (float)":"");
+    if(best->gpu_w!=w||best->gpu_h!=h)
+        fprintf(stderr,"[RSXD] RT ea=0x%x %ux%u -> %ux%u sfmt=0x%x\n",
+                ea,w,h,best->gpu_w,best->gpu_h,sfmt);
+    else
+        fprintf(stderr,"[RSXD] RT ea=0x%x %ux%u sfmt=0x%x%s\n",ea,w,h,sfmt,
+                isf?" (float)":"");
     return best;
 }
 
@@ -813,29 +895,29 @@ static void rp_begin(Surf* s){
         if(first){
             VkRenderPassBeginInfo rbi={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                 .renderPass=s->isf?g_rpf:g_rp,.framebuffer=s->fb,
-                .renderArea={{0,0},{s->w,s->h}}};
+                .renderArea={{0,0},{s->gpu_w,s->gpu_h}}};
             vkCmdBeginRenderPass(g_cmd,&rbi,VK_SUBPASS_CONTENTS_INLINE);
             static int dbgclr=-1;
-            if(dbgclr<0) dbgclr=getenv("PS3_RSXDBGCLR")?1:0;
+            if(dbgclr<0) dbgclr=config_advanced("PS3_RSXDBGCLR")?1:0;
             VkClearAttachment ca[2]={
                 {.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.colorAttachment=0,
                  .clearValue={.color={.float32={dbgclr?1.0f:0,0,dbgclr?1.0f:0,1}}}},
                 {.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT,
                  .clearValue={.depthStencil={1.0f,0}}}};
-            VkClearRect cr={.rect={{0,0},{s->w,s->h}},.layerCount=1};
+            VkClearRect cr={.rect=rbi.renderArea,.layerCount=1};
             vkCmdClearAttachments(g_cmd,2,ca,1,&cr);
             vkCmdEndRenderPass(g_cmd);
         }
     }
     VkRenderPassBeginInfo rbi={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass=s->isf?g_rpf:g_rp,.framebuffer=s->fb,
-        .renderArea={{0,0},{s->w,s->h}}};
+        .renderArea={{0,0},{s->gpu_w,s->gpu_h}}};
     vkCmdBeginRenderPass(g_cmd,&rbi,VK_SUBPASS_CONTENTS_INLINE);
     g_in_rp=1; g_cur=s;
 }
 
 static Surf* current_rt(void){
-    { static int mrtdbg=-1; if(mrtdbg<0) mrtdbg=getenv("PS3_RSX_MRTDBG")?1:0;
+    { static int mrtdbg=-1; if(mrtdbg<0) mrtdbg=config_advanced("PS3_RSX_MRTDBG")?1:0;
       if(mrtdbg){ static uint32_t last_ct=0xffffffffu;
         if(g_rsx.color_target!=last_ct){ last_ct=g_rsx.color_target;
             fprintf(stderr,"[MRT] target=0x%x A=0x%x/%u B=0x%x/%u C=0x%x/%u D=0x%x/%u fmt=0x%x\n",
@@ -869,8 +951,7 @@ static VkRect2D scissor_rect(const Surf* rt){
     if(sx>=rt->w){ sx=0; sw=0; } else if(sx+sw>rt->w) sw=rt->w-sx;
     if(sy>=rt->h){ sy=0; sh=0; } else if(sy+sh>rt->h) sh=rt->h-sy;
     if(!sw||!sh){ sx=sy=0; sw=sh=0; }
-    VkRect2D r={{(int32_t)sx,(int32_t)sy},{sw,sh}};
-    return r;
+    return surf_rect(rt,sx,sy,sw,sh);
 }
 
 static VkShaderModule make_module(const uint32_t* words, int n){
@@ -1084,11 +1165,45 @@ static void attr_layout(uint32_t a, VkFormat* fmt, uint32_t* stride, int* native
     }
 }
 
-static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, int isf,
+static int terrain_grid_axis(uint32_t dimension){
+    if(dimension<3) return 0;
+    uint32_t intervals=dimension-1;
+    return (intervals&(intervals-1))==0;
+}
+
+static uint32_t vtex_half_texel_mask(void){
+    static int enabled=-1;
+    if(enabled<0) enabled=config_advanced("PS3_RSX_TXLHALF")?1:0;
+    if(!enabled) return 0;
+
+    /* OEL's terrain displacement maps are X32F grids with 2^n+1 samples.
+       Billboard/point-sprite data uses X32Y32Z32W32 (0x9b), including the
+       64x64 tree lookup pages, and must retain the original coordinates. */
+    uint32_t mask=0;
+    for(uint32_t unit=0;unit<4;unit++){
+        const RsxTexture* texture=&g_rsx.vtex[unit];
+        uint32_t format=((texture->format>>8)&0xff)&0x9f;
+        uint32_t width=(texture->image_rect>>16)&0xffff;
+        uint32_t height=texture->image_rect&0xffff;
+        if(format==0x9c&&terrain_grid_axis(width)&&terrain_grid_axis(height))
+            mask|=1u<<unit;
+    }
+    return mask;
+}
+
+static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf* rt,
                            uint32_t* out_used_attrs, uint32_t* out_tex_used,
                            uint32_t* out_vtex_used, uint32_t* out_nconst){
     DP_T0(t_key);
+    int isf=rt->isf;
+    float scale_x=(float)rt->gpu_w/rt->w, scale_y=(float)rt->gpu_h/rt->h;
+    uint32_t vtex_half_mask=vtex_half_texel_mask();
     uint64_t h=0xcbf29ce484222325ull ^ (isf?0x5aa5ull:0);
+    h=hash_u32s(&vtex_half_mask,1,h);
+    if(scale_x!=1.0f||scale_y!=1.0f){
+        uint32_t scale_key[2]={f2u(scale_x),f2u(scale_y)};
+        h=hash_u32s(scale_key,2,h);
+    }
     uint32_t start=g_rsx.vp_start&0x1ff;
     static uint64_t vp_h; static uint32_t vp_n, vp_start=~0u, vp_epoch;
     if(start!=vp_start||g_vp_instr_epoch!=vp_epoch){
@@ -1149,7 +1264,7 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, int isf,
 
     static uint32_t vs_spv[262144], fs_spv[262144];
     { static int dumpn=-1;
-      if(dumpn<0){ const char* e=getenv("PS3_RSX_DUMPVS"); dumpn=e?atoi(e):0; }
+      if(dumpn<0){ const char* e=config_advanced("PS3_RSX_DUMPVS"); dumpn=e?atoi(e):0; }
       if(dumpn>0){ dumpn--;
           char pth[64]; static int dk;
           snprintf(pth,sizeof pth,"out/vp_%d.bin",dk);
@@ -1165,7 +1280,8 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, int isf,
     FpProgramSrc fps={.words=g_fp_words,.nwords=g_fp_nwords,.ctrl=g_rsx.fp_control,
         .alpha_func=g_rsx.alpha_test?g_rsx.alpha_func:0,
         .alpha_ref=g_rsx.alpha_ref,
-        .point_sprite=(prim==1)?g_rsx.point_sprite:0u};
+        .point_sprite=(prim==1)?g_rsx.point_sprite:0u,
+        .raster_scale_x=scale_x,.raster_scale_y=scale_y};
     for(int u=0;u<16;u++){ fps.shadow[u]=(uint8_t)tex_zfunc(u);
         fps.shadow_linear[u]=fps.shadow[u]?(uint8_t)tex_filter_linear(u):0;
         fps.tex_type[u]=(uint8_t)tex_target(u); }
@@ -1173,21 +1289,23 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, int isf,
     FpMeta meta;
     int nfs=fp_translate(&fps,fs_spv,262144,&meta);
     if(!nfs){ static int wn2; if(wn2++<16) fprintf(stderr,"[RSXD] fp_translate failed\n"); return VK_NULL_HANDLE; }
-    VpProgram vp={.instr=(const uint32_t(*)[4])g_rsx.vp_instr,.start=start,.nconst=468};
+    VpProgram vp={.instr=(const uint32_t(*)[4])g_rsx.vp_instr,.start=start,.nconst=468,
+                  .vtex_half_mask=vtex_half_mask,
+                  .point_scale=scale_y,.point_size_limit=g_point_size_limit};
     uint32_t used=0, outs=0, vtexu=0;
     int nvs=vp_translate(&vp,vs_spv,262144,&used,&outs,&vtexu);
     if(!nvs){ static int wn; if(wn++<16) fprintf(stderr,"[RSXD] vp_translate failed\n"); return VK_NULL_HANDLE; }
     { static int flatfs=-1, passvs=-1;
-      if(flatfs<0){ flatfs=getenv("PS3_RSX_FLATFS")?1:0;
-                    passvs=getenv("PS3_RSX_PASSVS")?1:0; }
+      if(flatfs<0){ flatfs=config_advanced("PS3_RSX_FLATFS")?1:0;
+                    passvs=config_advanced("PS3_RSX_PASSVS")?1:0; }
       if(flatfs){ int n2=dbg_flat_fs(fs_spv,262144); if(n2) nfs=n2; }
       static int uvfs=-1, texfs=-1;
-      if(uvfs<0){ uvfs=getenv("PS3_RSX_UVFS")?1:0; texfs=getenv("PS3_RSX_TEXFS")?1:0; }
+      if(uvfs<0){ uvfs=config_advanced("PS3_RSX_UVFS")?1:0; texfs=config_advanced("PS3_RSX_TEXFS")?1:0; }
       if(uvfs){ int n2=dbg_uv_fs(fs_spv,262144); if(n2) nfs=n2; }
       if(texfs){ int n2=dbg_tex_fs(fs_spv,262144); if(n2){ nfs=n2; meta.tex_used|=1; } }
       if(passvs){ int n2=dbg_passthru_vs(vs_spv,262144); if(n2){ nvs=n2; used=1; } }
       static const char* fsfile=(const char*)-1;
-      if(fsfile==(const char*)-1) fsfile=getenv("PS3_RSX_FSFILE");
+      if(fsfile==(const char*)-1) fsfile=config_advanced("PS3_RSX_FSFILE");
       if(fsfile){ FILE* ff=fopen(fsfile,"rb");
           if(ff){ size_t n3=fread(fs_spv,4,262144,ff); fclose(ff);
                   nfs=(int)n3; meta.tex_used|=1; } } }
@@ -1220,9 +1338,9 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, int isf,
     VkPipelineViewportStateCreateInfo vpst={.sType=VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
         .viewportCount=1,.scissorCount=1};
     static int nodepth=-1, noblend=-1, nocull=-1;
-    if(nodepth<0){ nodepth=getenv("PS3_RSX_NODEPTH")?1:0;
-                   noblend=getenv("PS3_RSX_NOBLEND")?1:0;
-                   nocull=getenv("PS3_RSX_NOCULL")?1:0; }
+    if(nodepth<0){ nodepth=config_advanced("PS3_RSX_NODEPTH")?1:0;
+                   noblend=config_advanced("PS3_RSX_NOBLEND")?1:0;
+                   nocull=config_advanced("PS3_RSX_NOCULL")?1:0; }
     VkPipelineRasterizationStateCreateInfo rs={.sType=VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
         .polygonMode=VK_POLYGON_MODE_FILL,
         .cullMode=(g_rsx.cull_enable&&!nocull)?((g_rsx.cull_face==0x405)?VK_CULL_MODE_BACK_BIT:
@@ -1341,9 +1459,9 @@ static VkSampler sampler_get(uint32_t unit, uint32_t nmip, int shadow){
     if(shadow||!(ctl0>>31)){ lod_min=0.0f; lod_max=(float)(nmip-1); }
     if(lod_max>(float)(nmip-1)) lod_max=(float)(nmip-1);
     if(lod_min>lod_max) lod_min=lod_max;
-    { static int ml0=-1; if(ml0<0) ml0=getenv("PS3_RSX_MAXLOD0")?1:0;
+    { static int ml0=-1; if(ml0<0) ml0=config_advanced("PS3_RSX_MAXLOD0")?1:0;
       if(ml0){ lod_min=0.0f; lod_max=0.0f; } }
-    { static int mln=-2; if(mln==-2){ const char* e=getenv("PS3_RSX_MINLOD");
+    { static int mln=-2; if(mln==-2){ const char* e=config_advanced("PS3_RSX_MINLOD");
         mln=e?atoi(e):-1; }
       if(mln>=0&&!shadow&&nmip>1){ lod_min=(float)mln;
           if(lod_min>lod_max) lod_min=lod_max; } }
@@ -1487,7 +1605,7 @@ static void tex_retire(void){
                 (unsigned long long)g_frame); } }
     static uint64_t cap;
     if(!cap){
-        const char* e=getenv("PS3_RSX_TEXMB");
+        const char* e=config_advanced("PS3_RSX_TEXMB");
         if(e&&atoi(e)>0) cap=(uint64_t)atoi(e)<<20;
         else{
             VkPhysicalDeviceMemoryProperties mp;
@@ -1637,7 +1755,7 @@ static Tex* tex_get(uint32_t unit){
                     for(uint32_t i2=0;i2<lw*lh;i2++){ uint32_t px=g_texscratch[i2];
                         l0sum+=(px&0xff)+((px>>8)&0xff)+((px>>16)&0xff); }
                     static int tdump=-1; static long tdn;
-                    if(tdump<0) tdump=getenv("PS3_RSX_TEXDUMP")?1:0;
+                    if(tdump<0) tdump=config_advanced("PS3_RSX_TEXDUMP")?1:0;
                     if(tdump&&tdn<128){ tdn++;
                         char pth[80];
                         snprintf(pth,sizeof pth,"out/tex_%x_%ux%u.bmp",ea,lw,lh);
@@ -1650,7 +1768,7 @@ static Tex* tex_get(uint32_t unit){
                             fwrite(g_base+ea,1,tot,rf); fclose(rf); } }
                 }
                 { static int tdm=-2; static long tdmn;
-                  if(tdm==-2){ const char* e=getenv("PS3_RSX_TEXDUMPMIPS");
+                  if(tdm==-2){ const char* e=config_advanced("PS3_RSX_TEXDUMPMIPS");
                                tdm=e?atoi(e):0; if(e&&!tdm) tdm=1; }
                   if(tdm>0&&!face&&!z&&w>=(uint32_t)tdm&&tdmn<512){ tdmn++;
                     char pth[80];
@@ -1722,7 +1840,8 @@ static Tex* tex_get(uint32_t unit){
 }
 
 typedef struct {
-    uint32_t ea, fmt, rect, pitch, qhash;
+    uint32_t ea, fmt, rect, pitch;
+    uint64_t content_hash;
     VkImage img; VkDeviceMemory mem; VkImageView view;
     uint64_t last_frame, use_frame; int ready; uint32_t w,h;
 } VTex;
@@ -1730,7 +1849,7 @@ typedef struct {
 static VTex g_vtex[NVTEX];
 
 static VkImageView vtex_get(uint32_t unit){
-    { static int vw=-1; if(vw<0) vw=getenv("PS3_RSX_VTEXWHITE")?1:0;
+    { static int vw=-1; if(vw<0) vw=config_advanced("PS3_RSX_VTEXWHITE")?1:0;
       if(vw) return 0; }
     RsxTexture* t=&g_rsx.vtex[unit&3];
     uint32_t fmtw=t->format;
@@ -1756,16 +1875,27 @@ static VkImageView vtex_get(uint32_t unit){
           fprintf(stderr,"[RSXD] vtex u%u aliases RT 0x%x %ux%u\n",unit,ea,w,h);
           return rv; } }
     uint32_t bpp=(base_fmt==0x9b)?16:4;
-    if(!pitch) pitch=w*bpp;
-    uint32_t bytes=h*pitch;
-    uint32_t qh=tex_qhash(ea,bytes);
+    uint32_t row_bytes=w*bpp;
+    if(!pitch) pitch=row_bytes;
+    const uint8_t* pixels=g_base+ea;
+    const uint8_t* limit=guest_limit(ea,loc);
+    if(pitch<row_bytes || pixels>=limit || (uint64_t)(h-1)*pitch+row_bytes>(uint64_t)(limit-pixels))
+        return 0;
+
+    /* The terrain streamer can update a few heights at the same guest address.
+       Hash every texel so these writes invalidate the cached image. */
+    uint64_t content_hash=0xcbf29ce484222325ull;
+    for(uint32_t y=0;y<h;y++)
+        content_hash=fnv1a(pixels+(size_t)y*pitch,row_bytes,content_hash);
     VTex* x=0;
     for(int i=0;i<NVTEX;i++){
         VTex* c2=&g_vtex[i];
         if(c2->ready&&c2->ea==ea&&c2->fmt==fmtw&&c2->rect==t->image_rect&&
            c2->pitch==pitch){
-            if(c2->qhash==qh){ c2->last_frame=c2->use_frame=g_frame;
-                               return c2->view; }
+            if(c2->content_hash==content_hash){
+                c2->last_frame=c2->use_frame=g_frame;
+                return c2->view;
+            }
             x=c2; break;
         }
     }
@@ -1803,7 +1933,7 @@ static VkImageView vtex_get(uint32_t unit){
     tstage_settle();
     float* dst=(float*)(g_tptr+g_toff); g_tstaged=1;
     for(uint32_t y=0;y<h;y++) for(uint32_t x2=0;x2<w;x2++){
-        const uint8_t* pxl=g_base+ea+y*pitch+x2*bpp;
+        const uint8_t* pxl=pixels+(size_t)y*pitch+x2*bpp;
         float* o=dst+(y*w+x2)*4;
         if(base_fmt==0x9b){
             for(int k=0;k<4;k++){
@@ -1840,7 +1970,7 @@ static VkImageView vtex_get(uint32_t unit){
             stages_for(b.dstAccessMask,0),0,0,0,0,0,1,&b);
     g_toff+=need;
     x->ea=ea; x->fmt=fmtw; x->rect=t->image_rect; x->pitch=pitch;
-    x->qhash=qh; x->ready=1; x->last_frame=x->use_frame=g_frame;
+    x->content_hash=content_hash; x->ready=1; x->last_frame=x->use_frame=g_frame;
     { static long nv2; if(++nv2<=64){
         float lo2=dst[0],hi2=dst[0]; double sum=0;
         for(uint32_t i2=0;i2<w*h;i2++){ float v=dst[i2*4];
@@ -2153,7 +2283,7 @@ void rsxd_end(void){
     if(!rt) return;
     if(g_rsx.depth_mask) rt->zfloat=(g_rsx.control0>>12)&1;
     static uint64_t bypass_frame=~0ull; static uint32_t bypass_rt;
-    { static int dof=-1; if(dof<0) dof=getenv("PS3_RSX_DOF")?1:0;
+    { static int dof=-1; if(dof<0) dof=config_advanced("PS3_RSX_DOF")?1:0;
       if(!dof&&prim==8&&rt->ea==0x22870000){
           uint32_t l0=(g_rsx.tex[0].format&3)?((g_rsx.tex[0].format&3)-1):0;
           uint32_t tea0=resolve(g_rsx.tex[0].offset,l0);
@@ -2168,7 +2298,7 @@ void rsxd_end(void){
       } }
     int fps_zero=0;
     { static int armed=-1;
-      if(armed<0) armed=getenv("PS3_RSX_FPSKIP")?1:0;
+      if(armed<0) armed=config_advanced("PS3_RSX_FPSKIP")?1:0;
       if(armed){
       static uint32_t fps_h[16]; static int fps_n=0, poll=0;
       if(!poll--){ poll=256; fps_n=0;
@@ -2194,9 +2324,32 @@ void rsxd_end(void){
                     (g_rsx.point_sprite>>1)&3,(g_rsx.point_sprite>>8)&0x3ff,
                     g_rsx.point_size_u32,g_rsx.point_params_en,
                     g_rsx.vp_out_mask,(g_rsx.vp_out_mask>>5)&1,rt->ea); }
+        { static int pdiag=-1; static int pcount;
+          if(pdiag<0) pdiag=config_advanced("RSX_POINTDBG")?1:0;
+          if(pdiag&&pcount<8){
+              pcount++;
+              fprintf(stderr,"[POINTDBG] draw=%d rt=0x%x vp_start=%u "
+                      "vp_scale=(%g,%g,%g,%g) vp_offset=(%g,%g,%g,%g)\n",
+                      pcount,rt->ea,g_rsx.vp_start,
+                      g_rsx.vp_scale[0],g_rsx.vp_scale[1],g_rsx.vp_scale[2],g_rsx.vp_scale[3],
+                      g_rsx.vp_offset[0],g_rsx.vp_offset[1],g_rsx.vp_offset[2],g_rsx.vp_offset[3]);
+              static const int ci[]={80,84,88,92,96,100,104,105,106,107,108,109,110,111,
+                                     129,130,216,218,219,220,221,464,465,466,467};
+              for(unsigned k=0;k<sizeof ci/sizeof*ci;k++)
+                  fprintf(stderr,"[POINTDBG] c[%d]=(%g,%g,%g,%g) age=%u\n",ci[k],
+                          g_rsx.vp_const[ci[k]][0],g_rsx.vp_const[ci[k]][1],
+                          g_rsx.vp_const[ci[k]][2],g_rsx.vp_const[ci[k]][3],
+                          g_rsx.draw_serial-g_rsx.vp_const_stamp[ci[k]]);
+              for(uint32_t a2=0;a2<16;a2++) if(g_rsx.vtx[a2].format){
+                  float vv[4]; staged_vertex(a2,0,vv);
+                  fprintf(stderr,"[POINTDBG] a%u fmt=0x%08x v0=(%g,%g,%g,%g)\n",
+                          a2,g_rsx.vtx[a2].format,vv[0],vv[1],vv[2],vv[3]);
+              }
+          }
+        }
     }
     uint32_t used=0, texu=0, vtexu=0, nfpc=0;
-    VkPipeline pipe=pipe_get(prim,0,rt->isf,&used,&texu,&vtexu,&nfpc);
+    VkPipeline pipe=pipe_get(prim,0,rt,&used,&texu,&vtexu,&nfpc);
     if(!pipe) return;
     DP_T0(t_tex);
     VkImageView vtview[4];
@@ -2209,10 +2362,10 @@ void rsxd_end(void){
     for(int u=0;u<16;u++){ tview[u]=white_view_for(tex_target((uint32_t)u));
                            tsamp[u]=g_sampler; }
     static int tdbg=-1;
-    if(tdbg<0) { const char* e=getenv("PS3_RSX_TEXDBG"); tdbg=e?atoi(e):0; }
+    if(tdbg<0) { const char* e=config_advanced("PS3_RSX_TEXDBG"); tdbg=e?atoi(e):0; }
     char tkind[17]; for(int i2=0;i2<17;i2++) tkind[i2]=0;
     static uint32_t whiteu=0xffffffffu;
-    if(whiteu==0xffffffffu){ const char* e=getenv("PS3_RSX_WHITEU");
+    if(whiteu==0xffffffffu){ const char* e=config_advanced("PS3_RSX_WHITEU");
         whiteu=e?(uint32_t)strtoul(e,NULL,16):0u; }
     for(uint32_t u=0;u<16;u++) if((texu&(1u<<u))&&!(whiteu&(1u<<u))){
         RsxTexture* t=&g_rsx.tex[u];
@@ -2496,7 +2649,7 @@ void rsxd_end(void){
     }
     if(g_ptbuf){
         static uint32_t visfp=0; static int vin=-1;
-        if(vin<0){ const char* e=getenv("PS3_RSX_VISFP");
+        if(vin<0){ const char* e=config_advanced("PS3_RSX_VISFP");
                    visfp=e?(uint32_t)strtoul(e,NULL,16):0; vin=1; }
         if(!visfp||visfp==(uint32_t)fnv1a(g_fp_words,g_fp_nwords*4,
                                           0xcbf29ce484222325ull)){
@@ -2606,8 +2759,11 @@ void rsxd_end(void){
       if(sx==0||sy==0){ vp.x=0; vp.y=0;
           vp.width=(float)rt->w; vp.height=(float)rt->h; vp.minDepth=0; vp.maxDepth=1; }
       { static int noflip=-1;
-        if(noflip<0) noflip=getenv("PS3_RSX_NOFLIP")?1:0;
+        if(noflip<0) noflip=config_advanced("PS3_RSX_NOFLIP")?1:0;
         if(noflip&&vp.height<0){ vp.y+=vp.height; vp.height=-vp.height; } }
+      float scale_x=(float)rt->gpu_w/rt->w, scale_y=(float)rt->gpu_h/rt->h;
+      vp.x*=scale_x; vp.width*=scale_x;
+      vp.y*=scale_y; vp.height*=scale_y;
       { static float lz[8][2]; static int nlz;
         int seen2=0;
         for(int k=0;k<nlz;k++) if(lz[k][0]==sz&&lz[k][1]==oz) seen2=1;
@@ -2659,24 +2815,24 @@ void rsxd_end(void){
     DP_T1(DP_REC,t_rec);
     g_rsx.draw_serial++;
     { static int snapn=-2; static int sk=0;
-      if(snapn==-2){ const char* e=getenv("PS3_RSX_SNAPBIG"); snapn=e?atoi(e):0; }
+      if(snapn==-2){ const char* e=config_advanced("PS3_RSX_SNAPBIG"); snapn=e?atoi(e):0; }
       static uint32_t snapea=0xffffffffu;
-      if(snapea==0xffffffffu){ const char* e=getenv("PS3_RSX_SNAPEA");
+      if(snapea==0xffffffffu){ const char* e=config_advanced("PS3_RSX_SNAPEA");
                                snapea=e?(uint32_t)strtoul(e,0,16):0; }
       static int armed=0;
       static long snapfrm=-1;
-      if(snapfrm<0){ const char* e=getenv("PS3_RSX_SNAPFRAME");
+      if(snapfrm<0){ const char* e=config_advanced("PS3_RSX_SNAPFRAME");
                      snapfrm=e?atol(e):0; }
       if(snapfrm){ armed=(long)g_frame>=snapfrm; }
       else if(nf>5000) armed=1;
       int snapcap=snapfrm?48:16;
       static int snapq=-1;
-      if(snapq<0) snapq=getenv("PS3_RSX_SNAPQUAD")?1:0;
+      if(snapq<0) snapq=config_advanced("PS3_RSX_SNAPQUAD")?1:0;
       static uint32_t snaptex=0xffffffffu;
-      if(snaptex==0xffffffffu){ const char* e=getenv("PS3_RSX_SNAPTEX");
+      if(snaptex==0xffffffffu){ const char* e=config_advanced("PS3_RSX_SNAPTEX");
                                 snaptex=e?(uint32_t)strtoul(e,0,16):0; }
       static uint32_t snaparm=0xffffffffu;
-      if(snaparm==0xffffffffu){ const char* e=getenv("PS3_RSX_SNAPARM");
+      if(snaparm==0xffffffffu){ const char* e=config_advanced("PS3_RSX_SNAPARM");
                                 snaparm=e?(uint32_t)strtoul(e,0,16):0; }
       static int armed2=0;
       if(snaparm){
@@ -2693,7 +2849,7 @@ void rsxd_end(void){
                       (snapea&&armed&&rt->ea==snapea&&sk<snapcap&&
                        (!snapq||(nf<=8&&prim==8))&&
                        (!snaptex||u0ea==snaptex));
-      if(want_snap){
+      if(want_snap&&(VkDeviceSize)rt->gpu_w*rt->gpu_h*(rt->isf?16u:4u)<=TBUF_CAP){
           rp_end(); cmd_begin();
           VkImageMemoryBarrier b4={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
               .srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -2706,7 +2862,7 @@ void rsxd_end(void){
           vkCmdPipelineBarrier(g_cmd,stages_for(b4.srcAccessMask,1),
             stages_for(b4.dstAccessMask,0),0,0,0,0,0,1,&b4);
           VkBufferImageCopy bic2={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
-              .imageExtent={rt->w,rt->h,1}};
+              .imageExtent={rt->gpu_w,rt->gpu_h,1}};
           tstage_settle();
           vkCmdCopyImageToBuffer(g_cmd,rt->img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
               g_tbuf,1,&bic2);
@@ -2718,7 +2874,7 @@ void rsxd_end(void){
             stages_for(b4.dstAccessMask,0),0,0,0,0,0,1,&b4);
           cmd_submit();
           char pth[64]; snprintf(pth,sizeof pth,"out/snap_%d.bmp",sk++);
-          write_bmp(pth,g_tptr,rt->w,rt->h);
+          write_bmp(pth,g_tptr,rt->gpu_w,rt->gpu_h);
           { char fp2[64]; snprintf(fp2,sizeof fp2,"out/snapfp_%d.bin",sk-1);
             FILE* g=fopen(fp2,"wb");
             if(g){ fwrite(g_fp_words,4,g_fp_nwords,g); fclose(g); }
@@ -2754,7 +2910,7 @@ void rsxd_end(void){
           }
       } }
     { static int cdump=-1; static uint32_t cwant; static int cn;
-      if(cdump<0){ const char* e=getenv("PS3_RSX_CDUMP");
+      if(cdump<0){ const char* e=config_advanced("PS3_RSX_CDUMP");
                    cdump=e?1:0; cwant=(e&&e[0]!='1')?(uint32_t)strtoul(e,0,16):0; }
       if(cdump&&cn<4&&(cwant||(texu&(1u<<13)))){
           uint32_t fh=(uint32_t)fnv1a(g_fp_words,g_fp_nwords*4,0xcbf29ce484222325ull);
@@ -2800,7 +2956,7 @@ void rsxd_end(void){
       }
       cdump_done: ; }
     { static uint32_t want=0xffffffffu;
-      if(want==0xffffffffu){ const char* e=getenv("PS3_RSX_DUMPFP");
+      if(want==0xffffffffu){ const char* e=config_advanced("PS3_RSX_DUMPFP");
                              want=e?(uint32_t)strtoul(e,0,16):0; }
       { static int bigdbg=-1; if(bigdbg<0) bigdbg=rsxd_diag_on("PS3_RSX_BIGDRAW","PS3_RSX_NOBIGDRAW");
         int bignew=0;
@@ -2851,7 +3007,7 @@ void rsxd_end(void){
                       dk,rt->ea,texu,nf);
               dk++; } } }
     { static int dbg=-1;
-      if(dbg<0) dbg=getenv("PS3_RSXDBG")?1:0;
+      if(dbg<0) dbg=config_advanced("PS3_RSXDBG")?1:0;
       if(dbg){ static long dn; if(dn++<400)
           fprintf(stderr,"[RSXDBG] draw#%ld rt=0x%x(%ux%u) prim=%u nf=%u nv=%u "
                   "attrs=0x%x tex=0x%x vp=(%.0f,%.0f %.0fx%.0f)\n",
@@ -2887,7 +3043,7 @@ static void rsxd_clear_inner(uint32_t mask){
     VkClearRect cr={.rect=scissor_rect(rt),.layerCount=1};
     if(!cr.rect.extent.width||!cr.rect.extent.height) return;
     static int dbgclr2=-1;
-    if(dbgclr2<0) dbgclr2=getenv("PS3_RSXDBGCLR")?1:0;
+    if(dbgclr2<0) dbgclr2=config_advanced("PS3_RSXDBGCLR")?1:0;
     if(dbgclr2) g_rsx.clear_color=0xffff00ff;
     if(mask&0xf0){
         uint32_t c=g_rsx.clear_color;
@@ -3029,7 +3185,7 @@ double rsxd_bench_line(char* out, size_t cap, int frames){
 
 static void dprof_dump(void){
     if(!dprof_on()) return;
-    { static int bench=-1; if(bench<0) bench=getenv("PS3_BENCH")?1:0;
+    { static int bench=-1; if(bench<0) bench=config_advanced("PS3_BENCH")?1:0;
       if(bench) return; }
     static uint64_t freq, w0; static int frames;
     if(!freq){ LARGE_INTEGER f; QueryPerformanceFrequency(&f); freq=(uint64_t)f.QuadPart; }
@@ -3076,7 +3232,7 @@ static void dprof_dump(void){
 }
 static void cachestats_dump(void){
     static int on=-1;
-    if(on<0) on=getenv("PS3_RSX_CACHESTATS")?1:0;
+    if(on<0) on=config_advanced("PS3_RSX_CACHESTATS")?1:0;
     if(!on) return;
     static uint64_t l_d,l_v,l_s,l_m,l_i,l_b,l_b16;
     if(g_dpdraws<l_d){ l_d=l_v=l_s=l_m=l_i=l_b=l_b16=0; }
@@ -3099,7 +3255,7 @@ static void cachestats_dump(void){
 }
 
 static void snap_surface_bmp(Surf* sf, const char* path){
-    VkDeviceSize need=(VkDeviceSize)sf->w*sf->h*4;
+    VkDeviceSize need=(VkDeviceSize)sf->gpu_w*sf->gpu_h*(sf->isf?16u:4u);
     if(!sf->img||!sf->inited||need>TBUF_CAP) return;
     cmd_begin();
     VkImageLayout from = sf->layout==1?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
@@ -3115,13 +3271,13 @@ static void snap_surface_bmp(Surf* sf, const char* path){
     vkCmdPipelineBarrier(g_cmd,stages_for(b.srcAccessMask,1),
             stages_for(b.dstAccessMask,0),0,0,0,0,0,1,&b);
     VkBufferImageCopy bic={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
-        .imageExtent={sf->w,sf->h,1}};
+        .imageExtent={sf->gpu_w,sf->gpu_h,1}};
     tstage_settle();
     vkCmdCopyImageToBuffer(g_cmd,sf->img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         g_tbuf,1,&bic);
     sf->layout=2;
     cmd_submit();
-    write_bmp(path,g_tptr,sf->w,sf->h);
+    write_bmp(path,g_tptr,sf->gpu_w,sf->gpu_h);
 }
 
 static void rsxd_statecap(const char* dir){
@@ -3135,9 +3291,9 @@ static void rsxd_statecap(const char* dir){
         for(int i=0;i<NSURF;i++){
             Surf* s=&g_surf[i];
             if(!s->img) continue;
-            fprintf(f,"  ea=0x%08x %4ux%-4u %s inited=%d layout=%d "
+            fprintf(f,"  ea=0x%08x %4ux%-4u GPU=%ux%u %s inited=%d layout=%d "
                       "zea=0x%08x zpitch=%u zfloat=%d last_frame=%llu\n",
-                    s->ea,s->w,s->h,s->isf?"F32":"U8 ",s->inited,s->layout,
+                    s->ea,s->w,s->h,s->gpu_w,s->gpu_h,s->isf?"F32":"U8 ",s->inited,s->layout,
                     s->zea,s->zpitch,s->zfloat,(unsigned long long)s->last_frame);
         }
         fprintf(f,"\n== texture cache ==\n");
@@ -3188,7 +3344,7 @@ static void rsxd_statecap(const char* dir){
     for(int i=0;i<NSURF;i++){
         Surf* s=&g_surf[i];
         if(!s->img||!s->inited) continue;
-        snprintf(p,sizeof p,"%s/rt_%08x_%ux%u.bmp",dir,s->ea,s->w,s->h);
+        snprintf(p,sizeof p,"%s/rt_%08x_%ux%u.bmp",dir,s->ea,s->gpu_w,s->gpu_h);
         snap_surface_bmp(s,p);
     }
     snprintf(p,sizeof p,"%s/capture.rsxc",dir);
@@ -3211,12 +3367,12 @@ int rsxd_flip_present(uint32_t disp_ea, uint32_t w, uint32_t h){
     return r;
 }
 static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
-    { static int wb=-1; if(wb<0) wb=getenv("PS3_RSX_WB")?1:0;
+    { static int wb=-1; if(wb<0) wb=config_advanced("PS3_RSX_WB")?1:0;
       if(g_up>0&&wb) wb_flush(); else g_nwb=0; }
     DP_T0(t_wb);
-    { static int df=-1; if(df<0) df=getenv("PS3_RSX_DUMPF32")?1:0;
-      static int nof=-1; if(nof<0) nof=getenv("PS3_RSX_NOF32WB")?1:0;
-      static int syncwb=-1; if(syncwb<0) syncwb=getenv("PS3_RSX_SYNCF32WB")?1:0;
+    { static int df=-1; if(df<0) df=config_advanced("PS3_RSX_DUMPF32")?1:0;
+      static int nof=-1; if(nof<0) nof=config_advanced("PS3_RSX_NOF32WB")?1:0;
+      static int syncwb=-1; if(syncwb<0) syncwb=config_advanced("PS3_RSX_SYNCF32WB")?1:0;
       if(g_up>0&&!nof){
         if(!syncwb) wb_drain((g_wbslot + WB_SLOTS - 1) % WB_SLOTS, df);
 
@@ -3225,7 +3381,7 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
         rp_end(); cmd_begin();
         for(int i=0;i<NSURF;i++){ Surf* sf=&g_surf[i];
             if(!sf->img||!sf->inited) continue;
-            static int allwb=-1; if(allwb<0) allwb=getenv("PS3_RSX_ALLWB")?1:0;
+            static int allwb=-1; if(allwb<0) allwb=config_advanced("PS3_RSX_ALLWB")?1:0;
             if(sf->isf){ if(sf->w>64) continue; }
             else       { if(!allwb||sf->w>128||sf->h>128) continue; }
             uint32_t need=sf->w*sf->h*(sf->isf?16u:4u);
@@ -3251,8 +3407,8 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
     g_frame++;
     g_fp_epoch++;
     { static int fmark=-1;
-      if(fmark<0) fmark=(getenv("PS3_RSX_TEXDBG")||getenv("PS3_RSX_QPROBE")||
-                         getenv("PS3_RSX_ZPROBE"))?1:0;
+      if(fmark<0) fmark=(config_advanced("PS3_RSX_TEXDBG")||config_advanced("PS3_RSX_QPROBE")||
+                         config_advanced("PS3_RSX_ZPROBE"))?1:0;
       if(fmark) fprintf(stderr,"[FRAME] %llu\n",(unsigned long long)g_frame); }
     if(dprof_on()){
         uint32_t vseg=VBUF_CAP/NFRAME, iseg=IBUF_CAP/NFRAME;
@@ -3311,7 +3467,7 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
     vkCmdPipelineBarrier(g_cmd,stages_for(b.srcAccessMask,1),
             stages_for(b.dstAccessMask,0),0,0,0,0,0,1,&b);
     cmd_flush();
-    { DP_T0(t_pr); rsxvk_present_image(s->img,s->w,s->h);
+    { DP_T0(t_pr); rsxvk_present_image(s->img,s->gpu_w,s->gpu_h);
       if(dprof_on()) g_dpflip_present+=dp_now()-t_pr; }
     cmd_begin();
     b.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
@@ -3323,47 +3479,26 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
     s->layout=0;
     cmd_flush();
     { static int shot2=-2, rtd=-2; static long fc2;
-      if(shot2==-2){ const char* e=getenv("PS3_RSXSHOT"); shot2=e?atoi(e):0;
-                     e=getenv("PS3_RSX_RTDUMP"); rtd=e?atoi(e):0; }
+      if(shot2==-2){ const char* e=config_advanced("PS3_RSXSHOT"); shot2=e?atoi(e):g_default_shot_interval;
+                     e=config_advanced("PS3_RSX_RTDUMP"); rtd=e?atoi(e):0; }
       ++fc2;
       if((shot2>0&&fc2==shot2)||(rtd>0&&(fc2%rtd)==0)){
           for(int i=0;i<NSURF;i++){
               Surf* sf=&g_surf[i];
               if(!sf->img||!sf->inited) continue;
-              VkDeviceSize need=(VkDeviceSize)sf->w*sf->h*4;
-              if(need>TBUF_CAP) continue;
-              cmd_begin();
-              VkImageLayout from = sf->layout==1?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                 : sf->layout==2?VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                                 : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-              VkImageMemoryBarrier b3={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                  .srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT,
-                  .dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT,
-                  .oldLayout=from,.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
-                  .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
-                  .image=sf->img,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
-              vkCmdPipelineBarrier(g_cmd,stages_for(b3.srcAccessMask,1),
-            stages_for(b3.dstAccessMask,0),0,0,0,0,0,1,&b3);
-              VkBufferImageCopy bic={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
-                  .imageExtent={sf->w,sf->h,1}};
-              tstage_settle();
-              vkCmdCopyImageToBuffer(g_cmd,sf->img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  g_tbuf,1,&bic);
-              sf->layout=2;
-              cmd_submit();
-              char pth[128]; snprintf(pth,sizeof pth,"out/rt_%08x_%ux%u.bmp",sf->ea,sf->w,sf->h);
-              write_bmp(pth,g_tptr,sf->w,sf->h);
+              char pth[128];
+              snprintf(pth,sizeof pth,"out/rt_%08x_%ux%u.bmp",sf->ea,sf->gpu_w,sf->gpu_h);
+              snap_surface_bmp(sf,pth);
           }
       } }
     { static int zp=-2; static long fz;
-      if(zp==-2){ const char* e=getenv("PS3_RSX_ZPROBE"); zp=e?atoi(e):0; }
+      if(zp==-2){ const char* e=config_advanced("PS3_RSX_ZPROBE"); zp=e?atoi(e):0; }
       if(zp>0&&((++fz)%zp)==0){
           for(int i=0;i<NSURF;i++){
               Surf* sf=&g_surf[i];
               if(!sf->img||!sf->inited||!sf->z) continue;
               if(!sf->zea) continue;
-              VkDeviceSize need=(VkDeviceSize)sf->w*sf->h*4;
+              VkDeviceSize need=(VkDeviceSize)sf->gpu_w*sf->gpu_h*4;
               if(need>TBUF_CAP) continue;
               cmd_begin();
               VkImageMemoryBarrier zb2={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -3377,7 +3512,7 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
               vkCmdPipelineBarrier(g_cmd,stages_for(zb2.srcAccessMask,1),
             stages_for(zb2.dstAccessMask,0),0,0,0,0,0,1,&zb2);
               VkBufferImageCopy zc2={.imageSubresource={VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1},
-                  .imageExtent={sf->w,sf->h,1}};
+                  .imageExtent={sf->gpu_w,sf->gpu_h,1}};
               tstage_settle();
               vkCmdCopyImageToBuffer(g_cmd,sf->z,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                   g_tbuf,1,&zc2);
@@ -3390,22 +3525,22 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
               cmd_submit();
               const float* zd=(const float*)g_tptr;
               float mn=1e30f,mx=-1e30f; double sum=0; long n=0,at0=0,at1=0;
-              for(uint32_t y=0;y<sf->h;y+=2) for(uint32_t x=0;x<sf->w;x+=2){
-                  float v=zd[(size_t)y*sf->w+x];
+              for(uint32_t y=0;y<sf->gpu_h;y+=2) for(uint32_t x=0;x<sf->gpu_w;x+=2){
+                  float v=zd[(size_t)y*sf->gpu_w+x];
                   if(v<mn)mn=v; if(v>mx)mx=v; sum+=v; n++;
                   if(v<=0.0f) at0++; if(v>=1.0f) at1++; }
               if(n) fprintf(stderr,"[ZPROBE] ea=0x%x zea=0x%x %ux%u  min=%.9f "
                       "max=%.9f avg=%.9f  at0=%.1f%% at1=%.1f%%%s\n",
-                      sf->ea,sf->zea,sf->w,sf->h,mn,mx,(float)(sum/n),
+                      sf->ea,sf->zea,sf->gpu_w,sf->gpu_h,mn,mx,(float)(sum/n),
                       100.0*at0/n,100.0*at1/n,
                       (mn>=1.0f)?"   <-- NOTHING EVER WRITTEN (all far)":"");
           }
       } }
     { static int shot=-2; static long fc;
-      if(shot==-2){ const char* e=getenv("PS3_RSXSHOT"); shot=e?atoi(e):0; }
+      if(shot==-2){ const char* e=config_advanced("PS3_RSXSHOT"); shot=e?atoi(e):g_default_shot_interval; }
       int req=g_shot_req; g_shot_req=0; ++fc;
       if(req||(shot>0&&(fc%shot)==0)){
-          VkDeviceSize need=(VkDeviceSize)s->w*s->h*4;
+          VkDeviceSize need=(VkDeviceSize)s->gpu_w*s->gpu_h*(s->isf?16u:4u);
           if(need<=TBUF_CAP){
               cmd_begin();
               VkImageMemoryBarrier b2={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -3419,7 +3554,7 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
               vkCmdPipelineBarrier(g_cmd,stages_for(b2.srcAccessMask,1),
             stages_for(b2.dstAccessMask,0),0,0,0,0,0,1,&b2);
               VkBufferImageCopy bic={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
-                  .imageExtent={s->w,s->h,1}};
+                  .imageExtent={s->gpu_w,s->gpu_h,1}};
               tstage_settle();
               vkCmdCopyImageToBuffer(g_cmd,s->img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                   g_tbuf,1,&bic);
@@ -3431,7 +3566,7 @@ static int rsxd_flip_present_inner(uint32_t disp_ea, uint32_t w, uint32_t h){
             stages_for(b2.dstAccessMask,0),0,0,0,0,0,1,&b2);
               s->layout=0;
               cmd_submit();
-              write_bmp("out/rsxshot.bmp",g_tptr,s->w,s->h);
+              write_bmp("out/rsxshot.bmp",g_tptr,s->gpu_w,s->gpu_h);
           }
       } }
     if(g_ptbuf&&g_ptptr){

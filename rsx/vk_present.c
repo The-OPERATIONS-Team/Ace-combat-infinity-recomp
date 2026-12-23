@@ -1,3 +1,4 @@
+#include "config.h"
 #include "vk_present.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -5,9 +6,12 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 
 static int              g_state = 0;
 static SDL_Window*      g_win;
+static HWND             g_window_handle;
 static void pad_init(void);
 static void aout_init(void);
 static VkInstance       g_inst;
@@ -17,6 +21,7 @@ static VkDevice         g_dev;
 static uint32_t         g_qfam;
 static VkQueue          g_q;
 static int              g_mirror_clamp;
+static float            g_point_size_max=1.0f;
 #define NPFRAME 2
 static VkCommandPool    g_cmdpool;
 static VkCommandBuffer  g_cmd[NPFRAME];
@@ -76,7 +81,7 @@ static int create_swapchain(void){
       if(npm>16) npm=16;
       vkGetPhysicalDeviceSurfacePresentModesKHR(g_pdev,g_surf,&npm,pms);
       VkPresentModeKHR want=VK_PRESENT_MODE_MAILBOX_KHR;
-      const char* e=getenv("PS3_PRESENT");
+      const char* e=config_get("Video", "Present");
       if(e&&!_stricmp(e,"fifo")) want=VK_PRESENT_MODE_FIFO_KHR;
       if(e&&!_stricmp(e,"immediate")) want=VK_PRESENT_MODE_IMMEDIATE_KHR;
       for(uint32_t i=0;i<npm;i++) if(pms[i]==want) pm=want; }
@@ -183,12 +188,15 @@ int rsxvk_init(void){
     g_win=SDL_CreateWindow("Ace Combat Infinity (recomp)",1280,720,
                            SDL_WINDOW_VULKAN|SDL_WINDOW_RESIZABLE);
     if(!g_win){ fprintf(stderr,"[RSXVK] CreateWindow: %s\n",SDL_GetError()); return 0; }
+    HWND hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(g_win),
+                                       SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    __atomic_store_n(&g_window_handle, hwnd, __ATOMIC_RELEASE);
 
     Uint32 next=0;
     const char* const* sdlext=SDL_Vulkan_GetInstanceExtensions(&next);
     if(!sdlext){ fprintf(stderr,"[RSXVK] GetInstanceExtensions: %s\n",SDL_GetError()); return 0; }
     const char* layers[1]; uint32_t nlayers=0;
-    if(getenv("PS3_VKVALIDATE")) layers[nlayers++]="VK_LAYER_KHRONOS_validation";
+    if(config_advanced("PS3_VKVALIDATE")) layers[nlayers++]="VK_LAYER_KHRONOS_validation";
     VkApplicationInfo ai={ .sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName="aci-recomp", .apiVersion=VK_API_VERSION_1_1 };
     VkInstanceCreateInfo ici={ .sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -218,8 +226,20 @@ int rsxvk_init(void){
     }
     if(best<0){ fprintf(stderr,"[RSXVK] no graphics+present queue\n"); return 0; }
     g_pdev=pds[best];
-    { VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(g_pdev,&pp);
-      fprintf(stderr,"[RSXVK] device: %s\n",pp.deviceName); }
+    VkPhysicalDeviceProperties device_properties;
+    vkGetPhysicalDeviceProperties(g_pdev,&device_properties);
+    fprintf(stderr,"[RSXVK] device: %s\n",device_properties.deviceName);
+    VkPhysicalDeviceFeatures supported_features;
+    vkGetPhysicalDeviceFeatures(g_pdev,&supported_features);
+    VkPhysicalDeviceFeatures enabled_features={0};
+    /* RSX point sprites use shader-written sizes greater than one pixel. */
+    enabled_features.largePoints=supported_features.largePoints;
+    g_point_size_max=enabled_features.largePoints ? device_properties.limits.pointSizeRange[1] : 1.0f;
+    fprintf(stderr,"[RSXVK] largePoints supported=%u enabled=%u range=(%g,%g) step=%g\n",
+            supported_features.largePoints,enabled_features.largePoints,
+            device_properties.limits.pointSizeRange[0],
+            device_properties.limits.pointSizeRange[1],
+            device_properties.limits.pointSizeGranularity);
 
     float prio=1.0f;
     VkDeviceQueueCreateInfo qci={ .sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -240,6 +260,7 @@ int rsxvk_init(void){
                        "MIRROR_ONCE wrap modes degrade to clamp\n");
     VkDeviceCreateInfo dci={ .sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount=1, .pQueueCreateInfos=&qci,
+        .pEnabledFeatures=&enabled_features,
         .enabledExtensionCount=ndevext, .ppEnabledExtensionNames=devext };
     VKCHK(vkCreateDevice(g_pdev,&dci,NULL,&g_dev));
     vkGetDeviceQueue(g_dev,g_qfam,0,&g_q);
@@ -261,6 +282,7 @@ int rsxvk_init(void){
 
 VkDevice         rsxvk_device(void){ return g_dev; }
 VkPhysicalDevice rsxvk_phys(void){ return g_pdev; }
+float rsxvk_point_size_max(void){ return g_point_size_max; }
 VkQueue          rsxvk_queue(void){ return g_q; }
 uint32_t         rsxvk_qfam(void){ return g_qfam; }
 int              rsxvk_have_mirror_clamp(void){ return g_mirror_clamp; }
@@ -448,7 +470,7 @@ static SDL_AudioStream* g_aout;
 static int              g_aout_failed;
 
 static void aout_init(void){
-    const char* e=getenv("PS3_AUDIO");
+    const char* e=config_advanced("PS3_AUDIO");
     if(e && e[0]=='0'){ fprintf(stderr,"[AUDIO] host output disabled (PS3_AUDIO=0)\n"); return; }
     if(!SDL_InitSubSystem(SDL_INIT_AUDIO)){
         fprintf(stderr,"[AUDIO] SDL audio unavailable: %s\n",SDL_GetError()); return; }
@@ -491,8 +513,14 @@ void rsxvk_set_title(const char* s){
 }
 
 int rsxvk_has_focus(void){
-    if(g_state<=0||!g_win) return 0;
-    return (SDL_GetWindowFlags(g_win)&SDL_WINDOW_INPUT_FOCUS)!=0;
+    HWND window = __atomic_load_n(&g_window_handle, __ATOMIC_ACQUIRE);
+    return window && window == GetForegroundWindow();
+}
+
+int rsxvk_key_pressed(int key){
+    /* Consume the transition in the background so it cannot fire on return. */
+    int pressed = GetAsyncKeyState(key) & 1;
+    return pressed && rsxvk_has_focus();
 }
 
 void rsxvk_pump_tick(void){

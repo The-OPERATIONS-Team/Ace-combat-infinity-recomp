@@ -124,10 +124,11 @@ static VkImageView dres_atlas(uint32_t ea, uint32_t w, uint32_t h,
         uint32_t uoff0[2]={0,0};
         vkCmdBindDescriptorSets(g_cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_playout,
                                 0,1,&dset[i],2,uoff0);
-        VkViewport vpv={.x=0,.y=(float)(i*bh),.width=(float)first->w,
-                        .height=(float)bh,.minDepth=0,.maxDepth=1};
+        VkRect2D sc=surf_rect(dst,0,i*bh,first->w,bh);
+        VkViewport vpv={.x=(float)sc.offset.x,.y=(float)sc.offset.y,
+                        .width=(float)sc.extent.width,.height=(float)sc.extent.height,
+                        .minDepth=0,.maxDepth=1};
         vkCmdSetViewport(g_cmd,0,1,&vpv);
-        VkRect2D sc={{0,(int32_t)(i*bh)},{first->w,bh}};
         vkCmdSetScissor(g_cmd,0,1,&sc);
         vkCmdDraw(g_cmd,3,1,0,0);
     }
@@ -230,10 +231,10 @@ static VkImageView depth_as_tex(uint32_t ea, uint32_t w, uint32_t h,
     uint32_t uoff0[2]={0,0};
     vkCmdBindDescriptorSets(g_cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_playout,
                             0,1,&dset,2,uoff0);
-    VkViewport vpv={.x=0,.y=0,.width=(float)dst->w,.height=(float)dst->h,
+    VkViewport vpv={.x=0,.y=0,.width=(float)dst->gpu_w,.height=(float)dst->gpu_h,
                     .minDepth=0,.maxDepth=1};
     vkCmdSetViewport(g_cmd,0,1,&vpv);
-    VkRect2D sc={{0,0},{dst->w,dst->h}};
+    VkRect2D sc={{0,0},{dst->gpu_w,dst->gpu_h}};
     vkCmdSetScissor(g_cmd,0,1,&sc);
     vkCmdDraw(g_cmd,3,1,0,0);
     rp_end();
