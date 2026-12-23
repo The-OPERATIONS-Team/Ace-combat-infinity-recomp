@@ -8,7 +8,7 @@ Work in increasing order of implementation and validation difficulty. The previo
 | 02 | [SPU polling](02-SPU-polling.md) | Compare complete reservation lines directly during idle detection | Same idle decisions on test streams, no lost wakeups, lower cost | Prototype rejected |
 | 03 | [SPU byte shuffles](03-SPU-shuffle.md) | Simplify endian conversions in SHUFB using native lane indices | Compare every selector and overlapping register case against the scalar path | Implemented |
 | 04 | [RSX draw setup](04-RSX-draw.md) | Profile descriptor updates and skip identical bindings inside a command buffer | Replay identical frames and check state resets, CPU time and image differences | Implemented |
-| 05 | SPU code generation | Extend block dispatch to other measured hot jobs individually | Verify continuation PCs, relocation and fallback. Check code size and build time | Planned |
+| 05 | [SPU code generation](05-SPU-codegen.md) | Extend block dispatch to other measured hot jobs individually | Verify continuation PCs, relocation and fallback. Check code size and build time | spu_run_ss prototype rejected |
 | 06 | Texture and vertex uploads | Reuse unchanged data with explicit invalidation on writes and render target aliases | Check terrain, sprites, missile trails and explosions in replay and live flight | Planned |
 | 07 | Native MLAA on CPU | Translate one measured SPU pass at a time to SIMD | Compare output bytes, borders, pitch, job completion and labels against original SPU work | Planned |
 | 08 | Vulkan compute MLAA | Keep intermediate data on the GPU where CPU visibility permits | Validate barriers, readbacks, scaling, image quality and frame latency | Planned |
