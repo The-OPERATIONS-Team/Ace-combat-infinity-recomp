@@ -179,17 +179,6 @@ The runtime honors explicit Matching2 signaling options. When the game registers
 
 On the same machine, ACI caches its IPv4 address pair before resolving the room host. The runtime refreshes that pair before the pre-join probe after switching to loopback. The RPCS3 host can then match the probe and the lobby stream to the guest's member slot and send its room status. A recompiled guest and a co-resident RPCS3 host reached the two-player lobby in a live test.
 
-The integration test uses two processes with separate accounts and loopback addresses. It exercises room search, join notifications, local member attribute 0x59, signaling callbacks, mapped and peer addresses, bidirectional datagrams, bidirectional streams, and room exit.
-
-Use a disposable RPCN protocol 32 server directory containing `rpcn.exe` and `cert.pem`. Configure 127.0.0.1 TCP 43133, UDP 3657, account creation, and world 65537 for NPWR04428_00. The test starts and stops the server and creates two accounts in its database. Run from a Windows developer shell with Clang and Python, keeping assertions enabled.
-
-```powershell
-New-Item -ItemType Directory -Force Build/Temp
-clang -std=c11 -Igen gen/config.c gen/rpcn.c gen/rpcn_password.c gen/game_matching.c gen/game_p2p.c tests/p2p-probe.c -o Build/Temp/p2p-probe.exe -lws2_32 -lsecur32 -lcrypt32 -lbcrypt
-python tests/test-p2p.py Build/Temp/http-integration/rpcn Build/Temp/p2p-probe.exe
-python tests/test-p2p.py Build/Temp/http-integration/rpcn Build/Temp/p2p-probe.exe default-mesh
-```
-
 ## Legal
 
 This project contains no code or assets from the game. Every recompiled file is produced on your machine from files you supply. ACE COMBAT is a trademark of Bandai Namco Entertainment. This project is not affiliated with Bandai Namco or Sony.
