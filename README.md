@@ -1,4 +1,4 @@
-# ACE COMBAT INFINITY static recompilation
+# Operation eternal liberation static recompilation
 
 A static recompilation of the PS3 version of ACE COMBAT INFINITY (NPUB31347) to native x86-64 Windows code.
 
