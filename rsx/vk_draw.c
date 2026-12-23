@@ -251,6 +251,17 @@ static uint64_t hash_u32s(const uint32_t* p, size_t n, uint64_t h){
     for(size_t i=0;i<n;i++){ h=(h^p[i])*0xff51afd7ed558ccdull; h^=h>>29; }
     return h;
 }
+static uint64_t hash_wide(const void* p, size_t n, uint64_t h){
+    const uint8_t* b=p;
+    uint64_t lane[4]={h,h^1,h^2,h^3};
+    size_t i=0;
+    for(;i+32<=n;i+=32) for(int k=0;k<4;k++){
+        uint64_t v; memcpy(&v,b+i+k*8,8);
+        lane[k]=(lane[k]^v)*0xff51afd7ed558ccdull; lane[k]^=lane[k]>>32;
+    }
+    for(int k=0;k<4;k++){ h=(h^lane[k])*0xff51afd7ed558ccdull; h^=h>>29; }
+    return fnv1a(b+i,n-i,h);
+}
 static uint32_t f2u(float f){ uint32_t u; memcpy(&u,&f,4); return u; }
 static void write_bmp(const char* path, const void* bgra, uint32_t w, uint32_t h){
     FILE* f=fopen(path,"wb");
@@ -1886,7 +1897,7 @@ static VkImageView vtex_get(uint32_t unit){
        Hash every texel so these writes invalidate the cached image. */
     uint64_t content_hash=0xcbf29ce484222325ull;
     for(uint32_t y=0;y<h;y++)
-        content_hash=fnv1a(pixels+(size_t)y*pitch,row_bytes,content_hash);
+        content_hash=hash_wide(pixels+(size_t)y*pitch,row_bytes,content_hash);
     VTex* x=0;
     for(int i=0;i<NVTEX;i++){
         VTex* c2=&g_vtex[i];
