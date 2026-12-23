@@ -534,6 +534,16 @@ int main(void){
     boot_fail("EBOOT.ELF was not found. Put your decrypted EBOOT.ELF in the game folder next to game.exe.", elf_path);
     return 1;
   }
+#ifdef _WIN32
+  const char* usrdir = config_get("Game", "UsrDir");
+  if(!usrdir) usrdir = GetFileAttributesA("vfs") == INVALID_FILE_ATTRIBUTES ? "game\\USRDIR" : "vfs";
+  DWORD attributes = GetFileAttributesA(usrdir);
+  if(attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)){
+    fclose(f);
+    boot_fail("The USRDIR folder was not found. Copy the game's USRDIR folder into the game folder next to game.exe.", usrdir);
+    return 1;
+  }
+#endif
   unsigned char magic[4] = {0};
   if(fread(magic, 1, 4, f) != 4 || memcmp(magic, "\x7f" "ELF", 4) != 0){
     fclose(f);
