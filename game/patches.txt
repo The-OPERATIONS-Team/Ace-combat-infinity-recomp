@@ -12,3 +12,4 @@
 0x00822158 0x419d0020 guard extern int ppu_gcm_extended_frame_rate(void); if (ppu_gcm_extended_frame_rate()) goto loc_822178;
 0x008ecb8c 0xec21f82a guard extern int ppu_gcm_extended_frame_rate(void); extern double ppu_ui_frame_step(void); if (ppu_gcm_extended_frame_rate()) ctx->f[1] = (float)(ctx->f[1] + ctx->f[31] * ppu_ui_frame_step());
 0x00aca0b4 0x4806d141 replace extern void ppu_mlaa_submit(PPUContext*, uint8_t*, PPCFunc); ctx->lr = 0xaca0b8ull; ppu_mlaa_submit(ctx, base, sub_b371f4);
+0x00663370 0x38e000c9 replace ctx->r[7] = 253;
