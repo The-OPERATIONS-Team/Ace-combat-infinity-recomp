@@ -74,7 +74,8 @@ static void surf_dst_done(Surf* ds){
         .image=ds->img,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
     vkCmdPipelineBarrier(g_cmd,stages_for(b.srcAccessMask,1),
             stages_for(b.dstAccessMask,0),0,0,0,0,0,1,&b);
-    ds->inited=1; ds->layout=0;
+    if(!ds->inited){ ds->zver=++g_surf_ver; g_surf_gen++; }
+    ds->inited=1; ds->layout=0; ds->cver=++g_surf_ver;
 }
 
 static void image_blit(VkImage src, VkRect2D sr, VkImage dst, VkRect2D dr){
@@ -176,7 +177,7 @@ static VkImage wb_resolve_image(uint32_t w, uint32_t h){
 static void wb_flush(void){
     if(!g_nwb) return;
     uint32_t resolve_w=0, resolve_h=0;
-    if(g_render_scale>1.0f){
+    if(g_render_scale!=1.0f){
         for(int i=0;i<g_nwb;i++){
             const Writeback* w=&g_wb[i];
             Surf* s=surf_exact(w->sea,w->sw,w->sh);

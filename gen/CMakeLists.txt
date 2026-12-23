@@ -4,6 +4,12 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 add_compile_options(-O1 -w -march=x86-64-v3)
 set_source_files_properties(
+  ../rsx/vk_draw.c
+  ../rsx/gcm_decode.c
+  ../rsx/tex_decode.c
+  ../rsx/fp_decode.c
+  PROPERTIES COMPILE_OPTIONS "-O2")
+set_source_files_properties(
   spu_body_spu_auto_d3a180.c
   PROPERTIES COMPILE_OPTIONS "-O0")
 set_source_files_properties(

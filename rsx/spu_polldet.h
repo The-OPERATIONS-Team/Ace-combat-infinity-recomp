@@ -17,14 +17,21 @@ static inline uint64_t spd_tag128(const void* p){
 typedef struct {
     uint32_t ea[SPD_LLSEEN];
     uint64_t tag[SPD_LLSEEN];
-    uint8_t  valid[SPD_LLSEEN];
+    long     seq[SPD_LLSEEN];
+    uint32_t valid;
     uint32_t idle;
 } SpdLlNew;
 
+static inline unsigned spd_ll_slot(uint32_t ea){ return (ea >> 7) & (SPD_LLSEEN - 1); }
+static inline void spd_ll_reset(SpdLlNew* s){ s->valid = 0; s->idle = 0; }
+
 static inline uint32_t spd_ll_new(SpdLlNew* s, uint32_t ea, uint64_t tag){
-    unsigned i = (ea >> 7) & (SPD_LLSEEN - 1);
-    if(s->valid[i] && s->ea[i] == ea && s->tag[i] == tag) return ++s->idle;
-    s->ea[i] = ea; s->tag[i] = tag; s->valid[i] = 1;
+    unsigned i = spd_ll_slot(ea);
+    if(s->valid & (1u << i)){
+        if(s->ea[i] == ea && s->tag[i] == tag) return ++s->idle;
+        s->valid = 0;
+    }
+    s->ea[i] = ea; s->tag[i] = tag; s->valid |= 1u << i;
     s->idle = 0;
     return 0;
 }

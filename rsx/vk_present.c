@@ -21,6 +21,7 @@ static VkDevice         g_dev;
 static uint32_t         g_qfam;
 static VkQueue          g_q;
 static int              g_mirror_clamp;
+static int g_have_bc;
 static float            g_point_size_max=1.0f;
 #define NPFRAME 2
 static VkCommandPool    g_cmdpool;
@@ -234,6 +235,8 @@ int rsxvk_init(void){
     VkPhysicalDeviceFeatures enabled_features={0};
     /* RSX point sprites use shader-written sizes greater than one pixel. */
     enabled_features.largePoints=supported_features.largePoints;
+    enabled_features.textureCompressionBC=supported_features.textureCompressionBC;
+    g_have_bc=supported_features.textureCompressionBC!=0;
     g_point_size_max=enabled_features.largePoints ? device_properties.limits.pointSizeRange[1] : 1.0f;
     fprintf(stderr,"[RSXVK] largePoints supported=%u enabled=%u range=(%g,%g) step=%g\n",
             supported_features.largePoints,enabled_features.largePoints,
@@ -286,6 +289,7 @@ float rsxvk_point_size_max(void){ return g_point_size_max; }
 VkQueue          rsxvk_queue(void){ return g_q; }
 uint32_t         rsxvk_qfam(void){ return g_qfam; }
 int              rsxvk_have_mirror_clamp(void){ return g_mirror_clamp; }
+int              rsxvk_have_bc(void){ return g_have_bc; }
 
 static void img_barrier(VkCommandBuffer cb, VkImage img,
                         VkImageLayout from, VkImageLayout to,

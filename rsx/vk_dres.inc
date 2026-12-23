@@ -47,7 +47,7 @@ static int dres_init(int mode){
         .pInputAssemblyState=&ia,.pViewportState=&vp,.pRasterizationState=&rs,
         .pMultisampleState=&ms,.pDepthStencilState=&ds,.pColorBlendState=&cb,
         .pDynamicState=&dst,.layout=g_playout,.renderPass=g_rp,.subpass=0};
-    VkResult r=vkCreateGraphicsPipelines(g_dev,VK_NULL_HANDLE,1,&pci,NULL,
+    VkResult r=vkCreateGraphicsPipelines(g_dev,pipe_cache(),1,&pci,NULL,
                                          &g_dres_pipe[mode]);
     vkDestroyShaderModule(g_dev,vm,NULL); vkDestroyShaderModule(g_dev,fm,NULL);
     if(r){ fprintf(stderr,"[RSXD] dres pipeline -> %d\n",(int)r); return 0; }
@@ -65,6 +65,19 @@ static int dres_init(int mode){
 
 static Surf* dres_find(uint32_t zea, uint32_t w, uint32_t h);
 
+static int dres_fresh(const Surf* dst, Surf* const* src, uint32_t n, int mode){
+    if(!dst->inited||!dst->dres_n||dst->dres_n!=n||dst->dres_mode!=mode||
+       dst->dres_cver!=dst->cver) return 0;
+    for(uint32_t i=0;i<n;i++)
+        if(dst->dres_src[i]!=(src[i]?src[i]->zver:0)) return 0;
+    return 1;
+}
+static void dres_done(Surf* dst, Surf* const* src, uint32_t n, int mode){
+    for(uint32_t i=0;i<n;i++) dst->dres_src[i]=src[i]?src[i]->zver:0;
+    dst->dres_n=n; dst->dres_mode=mode;
+    dst->dres_cver=dst->cver=++g_surf_ver;
+}
+
 static VkImageView dres_atlas(uint32_t ea, uint32_t w, uint32_t h,
                               Surf* first, uint32_t nband, int mode){
     if(!dres_init(mode)) return 0;
@@ -78,6 +91,7 @@ static VkImageView dres_atlas(uint32_t ea, uint32_t w, uint32_t h,
         if(band[i]==dst) band[i]=0;
         dset[i]=VK_NULL_HANDLE;
     }
+    if(dres_fresh(dst,band,nband,mode)) return rt_as_tex(ea,w,h);
     rp_end(); cmd_begin();
     VkImageMemoryBarrier zb={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask=VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -144,6 +158,7 @@ static VkImageView dres_atlas(uint32_t ea, uint32_t w, uint32_t h,
         vkCmdPipelineBarrier(g_cmd,stages_for(zb.srcAccessMask,1),
             stages_for(zb.dstAccessMask,0),0,0,0,0,0,1,&zb);
     }
+    dres_done(dst,band,nband,mode);
     { static long an; if(++an<=8){
         fprintf(stderr,"[RSXD] shadow atlas resolve zea=0x%x %ux%u bands=%u:",ea,w,h,nband);
         for(uint32_t i=0;i<nband;i++) fprintf(stderr," %s",band[i]?"ok":"--");
@@ -189,6 +204,7 @@ static VkImageView depth_as_tex(uint32_t ea, uint32_t w, uint32_t h,
     if(!dres_init(fixed_point)) return 0;
     Surf* dst=surf_get(ea,src->w,src->h);
     if(!dst||dst==src) return 0;
+    if(dres_fresh(dst,&src,1,mode)) return rt_as_tex(ea,dst->w,dst->h);
 
     rp_end(); cmd_begin();
     VkImageMemoryBarrier zb={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -246,6 +262,7 @@ static VkImageView depth_as_tex(uint32_t ea, uint32_t w, uint32_t h,
     zb.newLayout=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     vkCmdPipelineBarrier(g_cmd,stages_for(zb.srcAccessMask,1),
             stages_for(zb.dstAccessMask,0),0,0,0,0,0,1,&zb);
+    dres_done(dst,&src,1,mode);
 
     { static long dn; if(++dn<=16)
         fprintf(stderr,"[RSXD] depth resolve zea=0x%x %ux%u\n",ea,dst->w,dst->h); }

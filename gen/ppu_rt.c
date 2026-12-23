@@ -2846,6 +2846,7 @@ static unsigned gcm_read_frame_rate_limit(void){
 }
 
 void   rsxd_bench_reset(void);
+void   rsxd_guest_sync(void);
 double rsxd_bench_line(char* out, size_t cap, int frames);
 
 static uint32_t* g_bench_us;
@@ -2951,6 +2952,12 @@ typedef struct {
 } MlaaTrace;
 
 static __declspec(thread) MlaaTrace* mlaa_callback_trace;
+
+int ppu_mlaa_has_input(void){
+    static int on=-1;
+    if(on<0) on=config_advanced("PS3_RSX_WB")?1:0;
+    return on;
+}
 
 /* The guest loop at 0xaca070 advances even on rejection. At 0x1e012748
    the SPURS mask check returns 0x80410905 without setting the signal bit.
@@ -3115,6 +3122,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
                 uint32_t o=get, callret=0; int guard=0, stalled=0;
                 uint64_t acq_spin_q=0;
                 park_ea=0;
+                rsxd_guest_sync();
                 static uint32_t sem_off;
                 static uint32_t stall_hdr; static DWORD stall_since;
                 static uint32_t jts_off; static DWORD jts_since;
@@ -3171,6 +3179,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
                     for(uint32_t i=0;i<cnt && o!=put;i++,o+=4,aea+=4,arun-=4){
                         if(arun<4){ aea=gcm_ioff2ea_run(o,&arun); if(!aea) break; }
                         uint32_t arg=PPU_LW(g_base,aea), m=mth+(ni?0:i*4);
+                        if(m==0x050||m==0x068||m==0x06c||m==0x1d70||m==0x1d74||m==0xeb00) rsxd_guest_sync();
                         if(m==0x050){ PPU_STW(g_base,gcm_ctrl_ea+8,arg); }
                         else if(m==0x064||m==0x1d6c) sem_off=arg;
                         else if(m==0x068){
@@ -4995,7 +5004,7 @@ static int spu_intr_route(SpuThread* st, uint32_t intr, uint32_t data1){
             if(g_evfprof>0){ int hw=0; for(int i=0;i<6;i++) if(f->w[i].tid){hw=1;break;}
                 if(hw){ LARGE_INTEGER q; QueryPerformanceCounter(&q); f->p_set_qpc=q.QuadPart; } }
             WakeAllConditionVariable(&f->cv); LeaveCriticalSection(&f->cs);
-            if(k<=32||(k%32)==0) fprintf(stderr,"[SPU-EVF] %lu set id=0x%x bit=%u (n=%ld)\n",
+            if(k<=32||(k%4096)==0) fprintf(stderr,"[SPU-EVF] %lu set id=0x%x bit=%u (n=%ld)\n",
                                   (unsigned long)GetTickCount(),data1,bit,k);
         } else if (k<=32)
             fprintf(stderr,"[SPU-EVF] set id=0x%x bit=%u: no such flag\n",data1,bit);

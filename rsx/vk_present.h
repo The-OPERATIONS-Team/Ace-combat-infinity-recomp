@@ -28,6 +28,7 @@ void rsxvk_audio_ratio(float ratio);
 void rsxvk_audio_clear(void);
 
 int rsxvk_have_mirror_clamp(void);
+int rsxvk_have_bc(void);
 
 #ifdef VK_VERSION_1_0
 VkDevice          rsxvk_device(void);

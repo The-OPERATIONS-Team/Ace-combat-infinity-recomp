@@ -30,6 +30,11 @@ void rsx_set_display_buffer(uint32_t id, uint32_t offset, uint32_t pitch,
             id,offset,pitch,width,height);
 }
 
+int rsx_is_display_size(uint32_t w, uint32_t h){
+    for(int i=0;i<8;i++) if(g_disp[i].valid&&g_disp[i].width==w&&g_disp[i].height==h) return 1;
+    return 0;
+}
+
 void rsx_sync_read(uint32_t ea, uint32_t size){ (void)ea; (void)size; }
 
 void rsx_decode_frame_mark(void);

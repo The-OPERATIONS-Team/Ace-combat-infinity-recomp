@@ -115,7 +115,7 @@ A few settings in `config.ini`:
 | `[Audio] Volume` | Master volume, default `1.0` |
 | `[Input] GamepadForegroundOnly` | `1` requires window focus for gamepads and is the default. `0` allows gamepads to work in the background. Keyboard input always requires focus |
 | `[Video] Present` | `fifo` waits for your monitor's vsync. The default is `mailbox` when the driver offers it |
-| `[Video] RenderScale` | Internal GPU rendering multiplier from `1.0` to `3.0`. The default is `1.0`. `1.5` renders a 1280×720 target at 1920×1080, and `2.0` renders it at 2560×1440 |
+| `[Video] RenderScale` | Internal GPU rendering multiplier from `0.5` to `3.0`. The default is `1.0`. Values below `1.0` lower only the 3D scene, for slow GPUs. `1.5` renders a 1280×720 target at 1920×1080, and `2.0` renders it at 2560×1440 |
 | `[Video] FrameRateLimit` | Rendered frames per second, from `30` to `240`. Defaults to `30`, which uses the original pacing |
 | `[Advanced] PROF` | Set to `1` to enable the profiler. F7 starts and stops a recording in `out/` |
 
