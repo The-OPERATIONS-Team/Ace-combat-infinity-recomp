@@ -2295,7 +2295,7 @@ void rsxd_end(void){
     if(g_rsx.depth_mask) rt->zfloat=(g_rsx.control0>>12)&1;
     static uint64_t bypass_frame=~0ull; static uint32_t bypass_rt;
     { static int dof=-1; if(dof<0) dof=config_advanced("PS3_RSX_DOF")?1:0;
-      if(!dof&&prim==8&&rt->ea==0x22870000){
+      if(!dof&&prim==8&&rt->ea==0x22870000&&rt->w==1152&&rt->h==648){
           uint32_t l0=(g_rsx.tex[0].format&3)?((g_rsx.tex[0].format&3)-1):0;
           uint32_t tea0=resolve(g_rsx.tex[0].offset,l0);
           if(tea0==0x23240000||tea0==0x23170000){
