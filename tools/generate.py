@@ -8,6 +8,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+import mlaa
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GAME = os.path.join(ROOT, "game")
@@ -132,6 +135,10 @@ def main():
                                 "--raw", row["base"], row["entry"]], capture_output=True, text=True)
             if r.returncode:
                 sys.exit("error: spu-lift failed on %s\n%s" % (name, r.stderr))
+
+            if name == "spu_task_a" and row["sha1"] == mlaa.TASK_SHA1:
+                task = Path(out, "spu_body_spu_task_a.c")
+                task.write_bytes(mlaa.specialize(task.read_text()).encode("utf-8"))
 
     print("done. gen/ is ready to build")
 
