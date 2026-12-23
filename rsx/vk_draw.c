@@ -232,7 +232,31 @@ static uint32_t samp_hslot(uint64_t k){
 }
 
 #define NDSET 2048
-typedef struct { uint64_t key; VkDescriptorSet set; uint32_t gen; } DsetEnt;
+/* Buffer handles and the vertex sampler are fixed for the pool lifetime.
+   Dynamic offsets belong to the bind command, not the descriptor set. */
+typedef struct {
+    VkImageView views[16];
+    VkSampler samplers[16];
+    VkImageView vertex[4];
+    uint64_t fp_range;
+} DescriptorKey;
+_Static_assert(sizeof(DescriptorKey)==37*sizeof(uint64_t),
+               "DescriptorKey must contain exactly 37 packed words");
+
+static uint64_t descriptor_hash(const DescriptorKey* key){
+    uint64_t h=0xcbf29ce484222325ull;
+    const unsigned char* bytes=(const unsigned char*)key;
+    for(size_t i=0;i<sizeof *key;i+=8){
+        uint64_t word;
+        memcpy(&word,bytes+i,sizeof word);
+        h=(h^word)*0x100000001b3ull;
+    }
+    /* Fold high address bits into the bucket index of aligned handles. */
+    h^=h>>32;
+    h*=0xff51afd7ed558ccdull;
+    return h^(h>>33);
+}
+typedef struct { uint64_t key; VkDescriptorSet set; uint32_t gen; DescriptorKey bindings; } DsetEnt;
 static DsetEnt  g_dset[NDSET];
 static uint32_t g_dset_gen=1;
 static int      g_dset_live;
@@ -659,6 +683,16 @@ static void cmd_begin(void){
     g_cmd_open=1;
     if(qprobe_on()){ vkCmdResetQueryPool(g_cmd,g_qpool,0,NQUERY); g_nq=0; }
 }
+/* Cache only within one render pass. Auxiliary resolves bind their own
+   graphics state and always end their pass before returning. */
+static struct {
+    VkPipeline pipeline;
+    VkDescriptorSet set;
+    uint32_t vp_offset, fp_offset;
+    VkViewport viewport;
+    VkRect2D scissor;
+} g_bound;
+
 static void rp_end(void){
     if(g_in_rp){ vkCmdEndRenderPass(g_cmd); g_in_rp=0; }
 }
@@ -874,6 +908,7 @@ static void rp_begin(Surf* s){
     /* A draw or clear can change either attachment, even within a pass. */
     s->write_id=++g_surface_write_id;
     if(g_in_rp&&g_cur==s) return;
+    memset(&g_bound,0,sizeof g_bound);
     rp_end();
     cmd_begin();
     if(!s->inited||s->layout!=0){
@@ -2488,13 +2523,15 @@ void rsxd_end(void){
     VkPipeline pipe=pipe_get(prim,0,rt,&used,&texu,&vtexu,&nfpc);
     if(!pipe) return;
     DP_T0(t_tex);
-    VkImageView vtview[4];
+    DescriptorKey bindings;
+    VkImageView* vtview=bindings.vertex;
     for(int u=0;u<4;u++) vtview[u]=g_white_view;
     for(uint32_t u=0;u<4;u++) if(vtexu&(1u<<u)){
         VkImageView v=vtex_get(u);
         if(v) vtview[u]=v;
     }
-    VkImageView tview[16]; VkSampler tsamp[16];
+    VkImageView* tview=bindings.views;
+    VkSampler* tsamp=bindings.samplers;
     for(int u=0;u<16;u++){ tview[u]=white_view_for(tex_target((uint32_t)u));
                            tsamp[u]=g_sampler; }
     int tdbg=texture_debug_level();
@@ -2835,19 +2872,19 @@ void rsxd_end(void){
     VkDescriptorSet dset;
     int dset_hit=0, dset_slot=-1;
     {
-        uint64_t dk=0xcbf29ce484222325ull;
-        dk=fnv1a(tview,sizeof tview,dk);
-        dk=fnv1a(tsamp,sizeof tsamp,dk);
-        dk=fnv1a(vtview,sizeof vtview,dk);
-        dk=fnv1a(&fpcsz,sizeof fpcsz,dk);
+        bindings.fp_range=fpcsz;
+        uint64_t dk=descriptor_hash(&bindings);
         uint32_t b=(uint32_t)dk&(NDSET-1);
         for(uint32_t p=0;p<NDSET;p++){
             uint32_t i2=(b+p)&(NDSET-1);
             DsetEnt* e=&g_dset[i2];
             if(e->gen!=g_dset_gen){ dset_slot=(int)i2; break; }
-            if(e->key==dk){ dset=e->set; dset_hit=1; g_dpdsethit++; break; }
+            if(e->key==dk && !memcmp(&e->bindings,&bindings,sizeof bindings)){
+                dset=e->set; dset_hit=1; g_dpdsethit++; break;
+            }
         }
         if(!dset_hit&&dset_slot>=0){
+            g_dset[dset_slot].bindings=bindings;
             g_dset[dset_slot].key=dk;
             g_dset[dset_slot].gen=g_dset_gen;
         }
@@ -2905,10 +2942,17 @@ void rsxd_end(void){
     rp_begin(rt);
     if(reset_mask) clear_additive_mask(rt);
     if(additive) rt->additive_id=rt->write_id;
-    vkCmdBindPipeline(g_cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipe);
-    { uint32_t dynoff[2]={uoff,fpcoff};
+    int first_draw=!g_bound.pipeline;
+    if(g_bound.pipeline!=pipe){
+        vkCmdBindPipeline(g_cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipe);
+        g_bound.pipeline=pipe;
+    }
+    if(g_bound.set!=dset || g_bound.vp_offset!=uoff || g_bound.fp_offset!=fpcoff){
+      uint32_t dynoff[2]={uoff,fpcoff};
       vkCmdBindDescriptorSets(g_cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_playout,
-                              0,1,&dset,2,dynoff); }
+                              0,1,&dset,2,dynoff);
+      g_bound.set=dset; g_bound.vp_offset=uoff; g_bound.fp_offset=fpcoff;
+    }
     { float sx=g_rsx.vp_scale[0],sy=g_rsx.vp_scale[1],sz=g_rsx.vp_scale[2];
       float ox=g_rsx.vp_offset[0],oy=g_rsx.vp_offset[1],oz=g_rsx.vp_offset[2];
       VkViewport vp={.x=ox-sx,.y=oy-sy,.width=sx*2,.height=sy*2,
@@ -2946,11 +2990,17 @@ void rsxd_end(void){
                   (g_rsx.scissor_h>>16)&0xffff,(g_rsx.scissor_v>>16)&0xffff,
                   g_rsx.scissor_h&0xffff,g_rsx.scissor_v&0xffff,
                   g_rsx.cull_enable,g_rsx.cull_face,g_rsx.front_face); }
-      vkCmdSetViewport(g_cmd,0,1,&vp); }
+      if(first_draw || memcmp(&g_bound.viewport,&vp,sizeof vp)){
+          vkCmdSetViewport(g_cmd,0,1,&vp);
+          g_bound.viewport=vp;
+      } }
     { VkRect2D sc=scissor_rect(rt);
       if(fps_zero){ sc.offset.x=0; sc.offset.y=0;
                     sc.extent.width=1; sc.extent.height=1; }
-      vkCmdSetScissor(g_cmd,0,1,&sc); }
+      if(first_draw || memcmp(&g_bound.scissor,&sc,sizeof sc)){
+          vkCmdSetScissor(g_cmd,0,1,&sc);
+          g_bound.scissor=sc;
+      } }
     { VkBuffer vbufs[16]; VkDeviceSize voffs[16]; uint32_t nb=0;
       for(uint32_t a=0;a<16;a++) if(used&(1u<<a)){
           vbufs[nb]=g_vbuf; voffs[nb]=vbase_off[a]; nb++; }
