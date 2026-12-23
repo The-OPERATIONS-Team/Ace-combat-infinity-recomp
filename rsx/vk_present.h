@@ -34,9 +34,11 @@ int rsxvk_have_bc(void);
 VkDevice          rsxvk_device(void);
 VkPhysicalDevice  rsxvk_phys(void);
 float             rsxvk_point_size_max(void);
+float             rsxvk_max_anisotropy(void);
 VkQueue           rsxvk_queue(void);
 uint32_t          rsxvk_qfam(void);
-void rsxvk_present_image(VkImage img, uint32_t w, uint32_t h);
+int               rsxvk_vr(void);
+void rsxvk_present_image(VkImage img, VkRect2D part, uint32_t shape_w, uint32_t shape_h);
 #endif
 
 #ifdef __cplusplus

@@ -24,3 +24,18 @@
 0x0028fa14 0xfc20f890 guard extern int ppu_scene_hold(PPUContext*); if (ppu_scene_hold(ctx)) goto loc_28fde8;
 0x0029f564 0x4bff03cd replace extern int ppu_scene_update(PPUContext*, uint8_t*, PPCFunc); ctx->lr = 0x29f568ull; if (ppu_scene_update(ctx, base, sub_28f930)) goto loc_29f680;
 0x00824ee8 0x39290001 guard extern int ppu_gcm_extended_frame_rate(void); if (ppu_gcm_extended_frame_rate()) ctx->r[9] = 2;
+0x0024ab64 0x380000b0 guard extern int ppu_vr_widen_culling(const PPUContext*, uint8_t*); if (ppu_vr_widen_culling(ctx, base)) ctx->r[0] = 0xb0;
+0x004c13a8 0xe8410028 replace extern void ppu_vr_follow_head(uint8_t*); ctx->r[2] = PPU_LD(base, (uint32_t)(ctx->r[1] + 40)); ppu_vr_follow_head(base);
+0x002477e4 0x38800000 replace extern uint32_t ppu_vr_mark_camera(uint8_t*); ctx->r[4] = ppu_vr_mark_camera(base);
+0x00246edc 0x81624e28 replace extern void ppu_vr_write_camera(const PPUContext*, uint8_t*); ppu_vr_write_camera(ctx, base); ctx->r[11] = PPU_LW(base, (uint32_t)(ctx->r[2] + 20008));
+0x00542980 0xffc00890 guard extern int ppu_vr_is_steady(void); if (ppu_vr_is_steady()) ctx->f[30] = 0.5;
+0x004ea464 0x80090068 guard extern int ppu_vr_skips_shake(const PPUContext*); if (ppu_vr_skips_shake(ctx)) ctx->r[0] = 0;
+0x00247170 0x81224e2c replace extern void ppu_vr_widen_projection(uint8_t*); ppu_vr_widen_projection(base); ctx->r[9] = PPU_LW(base, (uint32_t)(ctx->r[2] + 20012));
+0x00195dec 0xf821ff71 replace extern void ppu_vr_tag_item(const PPUContext*, uint8_t*); ppu_vr_tag_item(ctx, base); PPU_STD(base, (uint32_t)(ctx->r[1] - 144), ctx->r[1]); ctx->r[1] -= 144;
+0x00194828 0x80170000 replace extern uint32_t ppu_vr_begin_item(const PPUContext*, uint8_t*); ctx->r[0] = ppu_vr_begin_item(ctx, base);
+0x00195d14 0xe8010100 replace extern void ppu_vr_end_items(const PPUContext*, uint8_t*); ppu_vr_end_items(ctx, base); ctx->r[0] = PPU_LD(base, (uint32_t)(ctx->r[1] + 256));
+0x003059fc 0xd00100d8 replace extern int ppu_vr_is_steady(void); if (!ppu_vr_is_steady()) PPU_STFS(base, (uint32_t)(ctx->r[1] + 216), ctx->f[0]);
+0x00305a04 0xd1a100dc replace extern int ppu_vr_is_steady(void); if (!ppu_vr_is_steady()) PPU_STFS(base, (uint32_t)(ctx->r[1] + 220), ctx->f[13]);
+0x004b8938 0x81220c58 replace extern void ppu_vr_tag_text(const PPUContext*, uint8_t*); ppu_vr_tag_text(ctx, base); ctx->r[9] = PPU_LW(base, (uint32_t)(ctx->r[2] + 3160));
+0x004bba20 0x801e0000 replace extern uint32_t ppu_vr_begin_text(const PPUContext*, uint8_t*); ctx->r[0] = ppu_vr_begin_text(ctx, base);
+0x004bbea0 0x3d300001 replace extern void ppu_vr_end_texts(const PPUContext*, uint8_t*); ppu_vr_end_texts(ctx, base); ctx->r[9] = ctx->r[16] + 65536;

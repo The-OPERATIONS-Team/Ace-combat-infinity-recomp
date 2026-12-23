@@ -3,6 +3,8 @@
 #include "spu_runtime.h"
 #include "rsx.h"
 #include "vk_present.h"
+#include "menu.h"
+#include "settings.h"
 #include "hprof.h"
 #include "statecap.h"
 #include "capture.h"
@@ -37,7 +39,6 @@ static uint32_t  g_heap = 0x1f000000u;
 static uint32_t  g_heap_hi;
 static CRITICAL_SECTION g_lock;
 static unsigned gcm_frame_rate_limit = 30;
-static unsigned gcm_read_frame_rate_limit(void);
 
 static __declspec(thread) uint64_t t_gid;
 static uint32_t g_curfn_decl_dummy;
@@ -1442,7 +1443,7 @@ static DWORD WINAPI evfprof_dump(LPVOID p);
 static void ppu_statecap(const char* dir);
 void ppu_rt_init(uint8_t* base, uint64_t size){
     load_system_language();
-    gcm_frame_rate_limit = gcm_read_frame_rate_limit();
+    gcm_frame_rate_limit = (unsigned)settings_at_start(SETTING_FRAME_RATE);
     fprintf(stderr, "[GCM] Frame rate limit: %u FPS\n", gcm_frame_rate_limit);
     g_base=base; g_size=size;
     statecap_init(base,size);
@@ -2879,16 +2880,10 @@ int ppu_scene_update(PPUContext* ctx, uint8_t* base, PPCFunc update){
     return 1;
 }
 
-static unsigned gcm_read_frame_rate_limit(void){
-    const char* value = config_get("Video", "FrameRateLimit");
-    if(!value) return 30;
-    char* end;
-    long fps = strtol(value, &end, 10);
-    if(*end || fps < 30 || fps > 240){
-        fprintf(stderr, "[GCM] FrameRateLimit must be an integer from 30 to 240. Using 30.\n");
-        return 30;
-    }
-    return (unsigned)fps;
+static long long gcm_flip_period(long long ticks_per_second){
+    long long limit = settings_get(SETTING_FRAME_RATE);
+    if((limit > 30) != (gcm_frame_rate_limit > 30)) limit = gcm_frame_rate_limit;
+    return (ticks_per_second + limit - 1) / limit;
 }
 
 void   rsxd_bench_reset(void);
@@ -3098,7 +3093,6 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
     LARGE_INTEGER qpf; QueryPerformanceFrequency(&qpf);
     long long vb_period = qpf.QuadPart / 60;
     const int extended_frame_rate = ppu_gcm_extended_frame_rate();
-    const long long flip_period = (qpf.QuadPart + gcm_frame_rate_limit - 1) / gcm_frame_rate_limit;
     long long next_flip_q = 0;
     { const char* e = config_advanced("PS3_VBLANK_MS");
       if(e){ int v=atoi(e); if(v>=4&&v<=33) vb_period = qpf.QuadPart*v/1000; } }
@@ -3334,7 +3328,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
         int flip_due = extended_frame_rate ? qnow.QuadPart >= next_flip_q
                                            : gcm_flip_mode != 2 || vb_now;
         if(flip_due && InterlockedExchange(&gcm_flip_pending,0)){
-            next_flip_q = qnow.QuadPart + flip_period;
+            next_flip_q = qnow.QuadPart + gcm_flip_period(qpf.QuadPart);
             gcm_flip_status=0;
             DWORD tq = gcm_flip_queued_t;
             DWORD tf0 = GetTickCount();
@@ -3742,6 +3736,7 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
             pad_stick(sp.rx,sp.ry,(int)rdz,rsn,rcv,&rx,&ry);
         }
     }
+    menu_pad_input(d1, d2, lx, ly);
     if(focused){
         #define KD(vk) (GetAsyncKeyState(vk) & 0x8000)
         if(KD(VK_RETURN)) d1 |= 1u<<3;
@@ -3759,6 +3754,16 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
         if(KD('I')) ry = 0;   if(KD('K')) ry = 255;
         if(KD('J')) rx = 0;   if(KD('L')) rx = 255;
         #undef KD
+    }
+    static uint16_t held_d1, held_d2;
+    if(menu_is_open()){
+        held_d1 = d1; held_d2 = d2;
+        d1 = d2 = 0;
+        lx = ly = rx = ry = 0x80;
+        trig[0] = trig[1] = 0;
+    } else {
+        held_d1 &= d1; held_d2 &= d2;
+        d1 &= ~held_d1; d2 &= ~held_d2;
     }
     w[0]=0; w[1]=0; w[2]=d1; w[3]=d2;
     w[4]=(uint16_t)rx; w[5]=(uint16_t)ry; w[6]=(uint16_t)lx; w[7]=(uint16_t)ly;
