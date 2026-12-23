@@ -83,7 +83,8 @@ This is the long step: around 10 to 15 minutes on a 12-thread CPU. The SPU job f
 
 If you downloaded a release, follow the `README.txt` that comes with it. You only need your decrypted `EBOOT.ELF` and the game's `USRDIR` folder.
 
-Copy `config.example.ini` to `config.ini` next to `game.exe`. Set `[Game] UsrDir` to the absolute path of your game's `USRDIR` folder, or leave it blank to use `game\USRDIR` next to the executable. Leave `[Game] Eboot` blank to use `game\EBOOT.ELF` or the path supplied when generating the sources. To capture the runtime diagnostics, run:
+Copy `config.example.ini` to `config.ini` next to `game.exe`. Set `[Game] UsrDir` to the absolute path of your game's `USRDIR` folder, or leave it blank to use `game\USRDIR` next to the executable. Leave `[Game] Eboot` blank to use `game\EBOOT.ELF` or the path supplied when generating the sources.
+Start `game.exe` directly, for example by double-clicking it. It keeps `cache`, `logs` and `out` in its own folder and writes its log to `logs\run.txt`. To send the log somewhere else, redirect it:
 
 ```
 gen\build\game.exe 2> game.log
@@ -125,7 +126,7 @@ Restart the game after changing `RenderScale`. The multiplier applies to GPU ren
 
 Set `FrameRateLimit = 60` under `[Video]` and restart to allow up to 60 rendered frames per second. The game continues to measure simulation time in real seconds. In-game cutscenes and frame-based menu animation use the original 30 FPS timing. The achieved rate depends on the scene, hardware, and Vulkan presentation mode.
 
-F8 writes a full state snapshot to `out/` and F9 starts or stops a gameplay capture that `rsxreplay` can play back. Both are for debugging.
+F8 writes a full state snapshot to `out/` and F9 starts or stops a gameplay capture that `rsxreplay` can play back. Each capture is saved as its own `out/rec_<date>_<time>.rsxc` file. Both are for debugging.
 
 ### RPCN sign-in
 

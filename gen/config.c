@@ -3,6 +3,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <errno.h>
+#include <io.h>
+#include <share.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +75,29 @@ static int parse_config(char* data)
         return 0;
     }
     return 1;
+}
+
+void config_enter_folder(void)
+{
+    wchar_t path[32768];
+    DWORD length = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
+    wchar_t* name = length && length < ARRAYSIZE(path) ? wcsrchr(path, L'\\') : NULL;
+    if (!name) return;
+    name[1] = L'\0';
+    if (!SetCurrentDirectoryW(path)) return;
+    CreateDirectoryW(L"logs", NULL);
+    CreateDirectoryW(L"out", NULL);
+
+    HANDLE output = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD mode;
+    if (output && output != INVALID_HANDLE_VALUE && !GetConsoleMode(output, &mode)) return;
+    FILE* log = _wfsopen(L"logs\\run.txt", L"w", _SH_DENYWR);
+    if (!log) return;
+    if (_fileno(stderr) >= 0 || freopen("NUL", "w", stderr)) {
+        fflush(stderr);
+        _dup2(_fileno(log), _fileno(stderr));
+    }
+    fclose(log);
 }
 
 int config_load(void)

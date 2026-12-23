@@ -510,7 +510,11 @@ static FILE* open_eboot(char* used, size_t n){
 }
 
 int main(void){
-  if(!config_load()) return 1;
+  config_enter_folder();
+  if(!config_load()){
+    boot_fail("config.ini could not be read. The log has the reason.", "logs\\run.txt");
+    return 1;
+  }
 #ifdef _WIN32
   uint8_t* base = NULL;
   if(!config_get("Advanced", "NOWRITEWATCH")){
