@@ -178,15 +178,18 @@ static inline void spu_rotqmbi(SpuReg* t, const SpuReg* a, unsigned n){
 }
 static inline void spu_shufb(SpuReg* t, const SpuReg* a, const SpuReg* b, const SpuReg* c){
 #if defined(SPU_SSE) && defined(__SSE4_1__)
-    __m128i va=spu_be_(a), vb=spu_be_(b), vc=spu_be_(c);
-    __m128i idx   = _mm_and_si128(vc, _mm_set1_epi8(0x0f));
-    __m128i sel   = _mm_blendv_epi8(_mm_shuffle_epi8(va,idx), _mm_shuffle_epi8(vb,idx),
-                                    _mm_slli_epi16(vc,3));
-    __m128i spec1 = _mm_blendv_epi8(_mm_set1_epi8((char)0xff), _mm_set1_epi8((char)0x80),
-                                    _mm_slli_epi16(vc,2));
-    __m128i spec  = _mm_blendv_epi8(_mm_setzero_si128(), spec1,
-                                    _mm_slli_epi16(vc,1));
-    spu_from_be_(t, _mm_blendv_epi8(sel, spec, vc));
+    /* Register bytes are reversed within each 32-bit word. Use the control
+       bytes in host order and map only the selected source index. PSHUFB
+       clears selectors with bit 7 set, leaving room for the special values. */
+    __m128i va = _mm_loadu_si128((const __m128i*)a);
+    __m128i vb = _mm_loadu_si128((const __m128i*)b);
+    __m128i vc = _mm_loadu_si128((const __m128i*)c);
+    __m128i idx = _mm_xor_si128(vc, _mm_set1_epi8(3));
+    __m128i sel = _mm_blendv_epi8(_mm_shuffle_epi8(va, idx), _mm_shuffle_epi8(vb, idx),
+                                  _mm_slli_epi16(vc, 3));
+    __m128i kind = _mm_and_si128(_mm_srli_epi16(vc, 5), _mm_set1_epi8(7));
+    __m128i lut = _mm_setr_epi8(0,0,0,0,0,0,-1,-128,0,0,0,0,0,0,0,0);
+    _mm_storeu_si128((__m128i*)t, _mm_or_si128(sel, _mm_shuffle_epi8(lut, kind)));
 #else
     uint8_t sa[16],sb[16],sc[16],d[16];
     spu_get_bytes(a,sa); spu_get_bytes(b,sb); spu_get_bytes(c,sc);
