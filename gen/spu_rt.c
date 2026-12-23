@@ -1102,15 +1102,9 @@ static volatile long g_spindump_fired;
 static void spin_dump(SpuThread* t);
 
 static void spu_thread_prio(void){
-    static int prio = -99;
-    if(prio == -99){
-        /* Normal priority avoids frame-to-frame scheduler delays while the
-           six SPU workers are the critical path. Keep the old Advanced key
-           as an override for users who need the previous behavior. */
-        const char* e = config_tuning("Optimizations", "SPU_THREAD_PRIORITY");
-        if(!e) e = config_advanced("PS3_SPU_PRIO");
-        prio = e ? atoi(e) : 0;
-    }
+    /* Read once per worker. The configuration is immutable after startup. */
+    const char* e = config_tuning("Optimizations", "SPU_THREAD_PRIORITY");
+    int prio = e ? atoi(e) : THREAD_PRIORITY_BELOW_NORMAL;
     if(prio) SetThreadPriority(GetCurrentThread(), prio);
 }
 static DWORD WINAPI spu_thread_main(LPVOID p){

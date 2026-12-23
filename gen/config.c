@@ -144,6 +144,8 @@ const char* config_tuning(const char* section, const char* key)
     if (!value) value = find_value("Advanced", key);
     if (!value && !_stricmp(key, "SPU_EVENT_LOG"))
         value = find_value("Advanced", "SPUEVENTLOG");
+    if (!value && !_stricmp(key, "SPU_THREAD_PRIORITY"))
+        value = find_value("Advanced", "SPU_PRIO");
     return value && *value ? value : NULL;
 }
 
