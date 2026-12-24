@@ -10,6 +10,7 @@ void rsx_init(uint8_t* base, uint32_t local_ea, uint32_t local_size,
 
 void rsx_method(uint32_t mth, uint32_t arg);
 
+int  rsx_is_display_size(uint32_t w, uint32_t h);
 void rsx_set_display_buffer(uint32_t id, uint32_t offset, uint32_t pitch,
                             uint32_t width, uint32_t height);
 

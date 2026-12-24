@@ -11,6 +11,7 @@ void rsxd_m2m(void);
 void rsxd_blit(void);
 void rsxd_report(uint32_t arg);
 void rsxd_i2d_word(uint32_t arg);
+void rsxd_guest_sync(void);
 
 int rsxd_flip_present(uint32_t disp_ea, uint32_t w, uint32_t h);
 void rsxd_set_default_shot_interval(int interval);

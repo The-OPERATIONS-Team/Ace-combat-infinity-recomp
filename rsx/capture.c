@@ -85,8 +85,27 @@ static char          g_reqpath[300];
 static long          g_reqframes;
 static const char*   g_stop_why = "";
 
-static char g_env_path[300] = "out/capture.rsxc";
+static char g_env_path[300];
 static long g_env_frames = -1;
+
+#define MIN_FREE_BYTES (4ull << 30)
+
+static void cap_default_path(char* path, size_t size){
+    if(g_env_path[0]){ snprintf(path, size, "%s", g_env_path); return; }
+    SYSTEMTIME t; GetLocalTime(&t);
+    snprintf(path, size, "out/rec_%02u%02u_%02u%02u%02u.rsxc",
+             t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+}
+
+static int cap_disk_low(void){
+    char dir[300]; snprintf(dir, sizeof dir, "%s", g_path);
+    char* end = dir + strlen(dir);
+    while(end > dir && end[-1] != '/' && end[-1] != '\\') end--;
+    *end = 0;
+    ULARGE_INTEGER avail;
+    return GetDiskFreeSpaceExA(dir[0] ? dir : NULL, &avail, NULL, NULL) &&
+           avail.QuadPart < MIN_FREE_BYTES;
+}
 
 static DWORD WINAPI cap_writer(LPVOID p){
     (void)p;
@@ -375,7 +394,8 @@ void cap_flip(uint32_t bufid){
     if(g_oom)                                     cap_stop("out of memory");
     { static int n; if(++n >= 16){ n = 0;
         FILE* f = fopen("capture.off", "rb");
-        if(f){ fclose(f); remove("capture.off"); cap_stop("capture.off"); } } }
+        if(f){ fclose(f); remove("capture.off"); cap_stop("capture.off"); }
+        if(cap_disk_low()) cap_stop("less than 4 GB of disk space left"); } }
     if(g_stop_req){ g_stop_req = 0; cap_finish(); }
 }
 
@@ -500,7 +520,7 @@ static int cap_take_request(void){
     long frames = 1;
     if(fgets(buf, sizeof buf, mk)){ long v = atol(buf); if(v != 0) frames = v; }
     fclose(mk); remove("capture.on");
-    snprintf(g_path, sizeof g_path, "%s", g_env_path);
+    cap_default_path(g_path, sizeof g_path);
     g_frames_left = frames > 0 ? frames : -1;
     return 1;
 }
@@ -508,7 +528,8 @@ static int cap_take_request(void){
 void cap_request(const char* path, int frames){
     if(g_cap_recording || g_cap_disable || g_req) return;
     g_reqframes = frames > 0 ? frames : -1;
-    snprintf(g_reqpath, sizeof g_reqpath, "%s", path ? path : g_env_path);
+    if(path) snprintf(g_reqpath, sizeof g_reqpath, "%s", path);
+    else cap_default_path(g_reqpath, sizeof g_reqpath);
     InterlockedExchange(&g_req, 1);
 }
 
@@ -542,9 +563,8 @@ static DWORD WINAPI cap_hotkey(LPVOID p){
         last = now;
         if(g_cap_recording) cap_stop("hotkey");
         else{
-            cap_request(g_env_path, (int)g_env_frames);
-            fprintf(stderr, "[CAP] hotkey: recording starts at the next flip "
-                            "(%s)\n", g_env_path);
+            cap_request(NULL, (int)g_env_frames);
+            fprintf(stderr, "[CAP] hotkey: recording starts at the next flip\n");
             fflush(stderr);
         }
     }
@@ -569,7 +589,7 @@ void cap_init(uint8_t* base, uint64_t mem_size){
 
     if(!config_advanced("PS3_CAP_NOKEY")) CreateThread(0, 0, cap_hotkey, 0, 0, 0);
     fprintf(stderr, "[CAP] armed: F9 starts/stops a gameplay recording -> %s "
-                    "(%s%s)\n", g_env_path,
+                    "(%s%s)\n", g_env_path[0] ? g_env_path : "out/rec_<date>_<time>.rsxc",
             g_env_frames > 0 ? "frame-limited" : "unlimited",
             g_cap_writewatch ? "" : ", NO write-watch - slow");
 }

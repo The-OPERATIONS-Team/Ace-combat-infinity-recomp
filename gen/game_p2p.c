@@ -727,7 +727,7 @@ static int select_ports(PPUContext* ctx, uint8_t* b, uint64_t size)
                 if (!set || !(PPU_LW(b, set) & bit)) continue;
                 if (!c->open) return -9;
                 Stream* s = c->stream;
-                int read = s ? s->received || s->state == CLOSED || (s->state == LISTENING && accepted(i)>=0) : c->head != NULL;
+                int read = s ? s->received || s->state == CLOSED || (s->state == LISTENING && accepted(i - FD_BASE)>=0) : c->head != NULL;
                 int write = !s || (s->state == ESTABLISHED && s->pending < STREAM_CAP);
                 if ((j==0 && read) || (j==1 && write) || (j==2 && s && s->state==CLOSED)) {
                     ready[j] |= bit;

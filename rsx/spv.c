@@ -23,6 +23,16 @@ void spvm_cap(SpvMod* m, uint32_t capability){
     else m->fail=1;
 }
 
+uint32_t spvm_view_index(SpvMod* m, int flat){
+    m->multiview=1;
+    spvm_cap(m,SpvCapMultiView);
+    uint32_t var=spvm_id(m);
+    G(m,SpvOpVariable,spvm_ptr(m,SpvSCInput,m->t_i32),var,SpvSCInput);
+    { uint32_t a[]={var,SpvDecBuiltIn,SpvBIViewIndex}; spvm_d(m,SpvOpDecorate,a,3); }
+    if(flat){ uint32_t a[]={var,SpvDecFlat}; spvm_d(m,SpvOpDecorate,a,2); }
+    return var;
+}
+
 void spvm_init(SpvMod* m){
     memset(m,0,sizeof *m);
     m->next_id=1;
@@ -112,6 +122,14 @@ uint32_t spvb_select4(SpvMod* m, uint32_t bvec, uint32_t a, uint32_t b){
     uint32_t id=spvm_id(m); B(m,SpvOpSelect,m->t_vf[4],id,bvec,a,b); return id;
 }
 
+static int put_string(uint32_t* out, int n, const char* s){
+    int len=(int)strlen(s), words=(len+4)/4;
+    for(int i=0;i<words;i++){ uint32_t w=0;
+        for(int b=0;b<4;b++){ int c=i*4+b; if(c<len) w|=(uint32_t)(unsigned char)s[c]<<(b*8); }
+        out[n++]=w; }
+    return n;
+}
+
 int spvm_finish(SpvMod* m, uint32_t entry, uint32_t exec_model,
                 const uint32_t* iface, int niface, int depth_replacing,
                 uint32_t* out, int cap){
@@ -121,11 +139,9 @@ int spvm_finish(SpvMod* m, uint32_t entry, uint32_t exec_model,
     W(0x07230203); W(0x00010000); W(0); W(m->next_id); W(0);
     W((2u<<16)|SpvOpCapability); W(1);
     for(int i=0;i<m->nxcap;i++){ W((2u<<16)|SpvOpCapability); W(m->xcap[i]); }
-    { const char* s="GLSL.std.450"; int len=(int)strlen(s), words=(len+4)/4;
-      W(((uint32_t)(2+words)<<16)|SpvOpExtInstImport); W(m->glsl);
-      for(int i=0;i<words;i++){ uint32_t w=0;
-          for(int b=0;b<4;b++){ int c=i*4+b; if(c<len) w|=(uint32_t)(unsigned char)s[c]<<(b*8); }
-          W(w); } }
+    if(n+16>cap) return 0;
+    if(m->multiview){ W((6u<<16)|SpvOpExtension); n=put_string(out,n,"SPV_KHR_multiview"); }
+    W((6u<<16)|SpvOpExtInstImport); W(m->glsl); n=put_string(out,n,"GLSL.std.450");
     W((3u<<16)|SpvOpMemoryModel); W(0); W(1);
     { const char* s="main"; int words=2;
       W(((uint32_t)(3+words+niface)<<16)|SpvOpEntryPoint);

@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import struct
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,45 @@ def write_reloc_images(path, images):
         f.write("\n".join(out) + "\n")
 
 
+def sync_runtime(out):
+    # Only copy repository-owned files for out-of-tree builds. The default
+    # output directory already contains them alongside the lifted sources.
+    source = Path(ROOT, "gen")
+    dest = Path(out)
+    if source.samefile(dest):
+        return
+    for name in (
+        "CMakeLists.txt",
+        "config.c",
+        "config.h",
+        "game_http.c",
+        "game_http.h",
+        "game_matching.c",
+        "game_matching.h",
+        "game_p2p.c",
+        "game_p2p.h",
+        "game_tus.c",
+        "game_tus.h",
+        "matching_proto.h",
+        "ppu_rt.c",
+        "ppu_runtime.h",
+        "rpcn.c",
+        "rpcn.h",
+        "rpcn_password.c",
+        "rpcn_password.h",
+        "settings.c",
+        "settings.h",
+        "spu_bodies.c",
+        "spu_interp.c",
+        "spu_rt.c",
+        "spu_runtime.h",
+        "vr_camera.c",
+    ):
+        src, dst = source / name, dest / name
+        if not dst.exists() or src.read_bytes() != dst.read_bytes():
+            shutil.copyfile(src, dst)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Generate the recompiled sources in gen/ from your own game files.")
     ap.add_argument("--eboot", required=True, help="decrypted EBOOT.ELF of NPUB31347")
@@ -139,6 +179,8 @@ def main():
             if name == "spu_task_a" and row["sha1"] == mlaa.TASK_SHA1:
                 task = Path(out, "spu_body_spu_task_a.c")
                 task.write_bytes(mlaa.specialize(task.read_text()).encode("utf-8"))
+
+    sync_runtime(out)
 
     print("done. gen/ is ready to build")
 

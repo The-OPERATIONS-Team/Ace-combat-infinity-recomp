@@ -30,7 +30,8 @@ typedef struct {
     uint32_t remap[16];
     uint8_t  shadow[16];
     uint8_t  shadow_lin[16];
-    uint32_t t_v2i;
+    uint32_t t_v2i, t_v3i;
+    uint32_t layer;
     uint32_t fpc_var, fpc_pv4;
     int      cur_imm;
     uint32_t entry;
@@ -406,8 +407,28 @@ static uint32_t v2(FpCtx* c, uint32_t x, uint32_t y){
     uint32_t a[]={m->t_vf[2],id,x,y}; spvm_b(m,SpvOpCompositeConstruct,a,4);
     return id;
 }
+static uint32_t with_layer(FpCtx* c, uint32_t uv){
+    if(!c->layer) return uv;
+    SpvMod* m=&c->m;
+    uint32_t x=spvb_extract(m,m->t_f32,uv,0), y=spvb_extract(m,m->t_f32,uv,1), id=spvm_id(m);
+    uint32_t a[]={m->t_vf[3],id,x,y,c->layer}; spvm_b(m,SpvOpCompositeConstruct,a,5);
+    return id;
+}
+static uint32_t image_size(FpCtx* c, uint32_t im){
+    SpvMod* m=&c->m;
+    if(c->layer&&!c->t_v3i){ c->t_v3i=spvm_id(m);
+        uint32_t a[]={c->t_v3i,m->t_i32,3}; spvm_g(m,SpvOpTypeVector,a,3); }
+    uint32_t v2i=v2i_type(c), all=spvm_id(m);
+    { uint32_t a[]={c->layer?c->t_v3i:v2i,all,im,spvm_ci(m,0)}; spvm_b(m,SpvOpImageQuerySizeLod,a,4); }
+    if(!c->layer) return all;
+    uint32_t size=spvm_id(m);
+    { uint32_t a[]={v2i,size,all,all,0,1}; spvm_b(m,SpvOpVectorShuffle,a,6); }
+    return size;
+}
 static uint32_t tex_lod(FpCtx* c, uint32_t img, uint32_t uv, uint32_t lod){
-    SpvMod* m=&c->m; uint32_t id=spvm_id(m);
+    SpvMod* m=&c->m;
+    uv=with_layer(c,uv);
+    uint32_t id=spvm_id(m);
     uint32_t a[]={m->t_vf[4],id,img,uv,2 ,lod};
     spvm_b(m,SpvOpImageSampleExplicitLod,a,6);
     return id;
@@ -443,9 +464,7 @@ static uint32_t shadow_pcf(FpCtx* c, uint32_t img, uint32_t uv, uint32_t ref,
     spvm_cap(m,SpvCapImageQuery);
     uint32_t im=spvm_id(m);
     { uint32_t a[]={c->t_img[FP_TEX_2D],im,img}; spvm_b(m,SpvOpImage,a,3); }
-    uint32_t szi=spvm_id(m);
-    { uint32_t a[]={v2i_type(c),szi,im,spvm_ci(m,0)};
-      spvm_b(m,SpvOpImageQuerySizeLod,a,4); }
+    uint32_t szi=image_size(c,im);
     uint32_t sz=spvb_un(m,SpvOpConvertSToF,m->t_vf[2],szi);
     uint32_t half=v2(c,spvm_cf(m,0.5f),spvm_cf(m,0.5f));
     uint32_t one =v2(c,spvm_cf(m,1.0f),spvm_cf(m,1.0f));
@@ -579,6 +598,7 @@ static uint32_t sample(FpCtx* c, const FpInstr* in, uint32_t coord, int proj,
         c->last_shadow=sh; c->last_uv=uv; c->last_ref=ref;
         return splat(c,sh);
     }
+    if(ty==FP_TEX_2D) uv=with_layer(c,uv);
     uint32_t id=spvm_id(m);
     if(explicit_lod){
         uint32_t a[]={m->t_vf[4],id,img,uv,SpvImgLod,lod};
@@ -693,6 +713,8 @@ int fp_translate(const FpProgramSrc* p, uint32_t* out, int cap, FpMeta* meta){
     }
 
     uint32_t iface[40]; int nif=0;
+    uint32_t v_view=p->stereo?spvm_view_index(m,1):0;
+    if(v_view) iface[nif++]=v_view;
     uint32_t p_in_v4=spvm_ptr(m,SpvSCInput,m->t_vf[4]);
     uint32_t p_out_v4=spvm_ptr(m,SpvSCOutput,m->t_vf[4]);
     c->v_fragcoord=spvm_id(m);
@@ -768,7 +790,7 @@ int fp_translate(const FpProgramSrc* p, uint32_t* out, int cap, FpMeta* meta){
             for(int u=0;u<16;u++) if((tex_ref&(1u<<u))&&c->tex_type[u]==k) any=1;
             if(!any) continue;
             c->t_img[k]=spvm_id(m);
-            { uint32_t a[]={c->t_img[k],m->t_f32,DIM[k],0,0,0,1,0 };
+            { uint32_t a[]={c->t_img[k],m->t_f32,DIM[k],0,p->layered&&k==FP_TEX_2D,0,1,0 };
               spvm_g(m,SpvOpTypeImage,a,8); }
             c->t_simg[k]=spvm_id(m);
             { uint32_t a[]={c->t_simg[k],c->t_img[k]}; spvm_g(m,SpvOpTypeSampledImage,a,2); }
@@ -814,6 +836,8 @@ int fp_translate(const FpProgramSrc* p, uint32_t* out, int cap, FpMeta* meta){
     }
     c->zero4=spvm_cf4(m,0,0,0,0);
     c->one4=spvm_cf4(m,1,1,1,1);
+    if(p->layered) c->layer=v_view?spvb_un(m,SpvOpConvertSToF,m->t_f32,spvb_load(m,m->t_i32,v_view))
+                                  :spvm_cf(m,0.0f);
     spvb_store(m,c->v_scratch,c->zero4);
     for(int r=0;r<64;r++){ if(c->v_r[r]) spvb_store(m,c->v_r[r],c->zero4);
                            if(c->v_h[r]) spvb_store(m,c->v_h[r],c->zero4); }

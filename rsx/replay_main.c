@@ -1,4 +1,5 @@
 #include "config.h"
+#include "menu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1014,7 +1015,7 @@ int main(int argc, char** argv){
     int started = 0;
 
     for(;;){
-        if(started && rsxvk_has_focus()){
+        if(started && rsxvk_has_focus() && !menu_is_open()){
             if(keyhit(VK_ESCAPE)) break;
             if(keyhit(VK_SPACE)){ paused = !paused; pacing = 0; }
             if(keyhit('L'))      loop = !loop;

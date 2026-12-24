@@ -3,6 +3,8 @@
 #include "spu_runtime.h"
 #include "rsx.h"
 #include "vk_present.h"
+#include "menu.h"
+#include "settings.h"
 #include "hprof.h"
 #include "statecap.h"
 #include "capture.h"
@@ -37,7 +39,6 @@ static uint32_t  g_heap = 0x1f000000u;
 static uint32_t  g_heap_hi;
 static CRITICAL_SECTION g_lock;
 static unsigned gcm_frame_rate_limit = 30;
-static unsigned gcm_read_frame_rate_limit(void);
 
 static __declspec(thread) uint64_t t_gid;
 static uint32_t g_curfn_decl_dummy;
@@ -1442,7 +1443,7 @@ static DWORD WINAPI evfprof_dump(LPVOID p);
 static void ppu_statecap(const char* dir);
 void ppu_rt_init(uint8_t* base, uint64_t size){
     load_system_language();
-    gcm_frame_rate_limit = gcm_read_frame_rate_limit();
+    gcm_frame_rate_limit = (unsigned)settings_at_start(SETTING_FRAME_RATE);
     fprintf(stderr, "[GCM] Frame rate limit: %u FPS\n", gcm_frame_rate_limit);
     g_base=base; g_size=size;
     statecap_init(base,size);
@@ -2833,19 +2834,60 @@ double ppu_ui_frame_step(void){
     return frames < 3.0 ? frames : 3.0;
 }
 
-static unsigned gcm_read_frame_rate_limit(void){
-    const char* value = config_get("Video", "FrameRateLimit");
-    if(!value) return 30;
-    char* end;
-    long fps = strtol(value, &end, 10);
-    if(*end || fps < 30 || fps > 240){
-        fprintf(stderr, "[GCM] FrameRateLimit must be an integer from 30 to 240. Using 30.\n");
-        return 30;
+int ppu_ui_whole_frames(double* rest){
+    *rest += ppu_ui_frame_step() * (1000.0 / 1001.0);
+    int frames = (int)*rest;
+    *rest -= frames;
+    return frames;
+}
+
+static int scene_held;
+static int scene_timed;
+
+int ppu_scene_hold(PPUContext* ctx){
+    if(!scene_timed) return 0;
+    if(scene_held) return 1;
+    ctx->f[31] = 1.0f / 30.0f;
+    return 0;
+}
+
+int ppu_scene_update(PPUContext* ctx, uint8_t* base, PPCFunc update){
+    static double owed;
+    static uint32_t last_frame;
+    if(!ppu_gcm_extended_frame_rate()){
+        update(ctx, base);
+        return 0;
     }
-    return (unsigned)fps;
+    uint64_t toc = ctx->r[2], scene = ctx->r[3], lr = ctx->lr;
+    uint32_t frame = PPU_LW(base, 0xe94440 + 0x2c);
+    int steps = 1;
+    if(frame - last_frame > 2) owed = 0.0;
+    else steps = ppu_ui_whole_frames(&owed);
+    last_frame = frame;
+
+    scene_timed = 1;
+    scene_held = steps == 0;
+    update(ctx, base);
+    for(int i = 1; i < steps && !PPU_LW(base, (uint32_t)scene + 4); i++){
+        ctx->r[2] = toc;
+        ctx->r[3] = scene;
+        ctx->lr = lr;
+        ctx->f[1] = 0.0;
+        update(ctx, base);
+    }
+    scene_timed = 0;
+    scene_held = 0;
+    return 1;
+}
+
+static long long gcm_flip_period(long long ticks_per_second){
+    long long limit = settings_get(SETTING_FRAME_RATE);
+    if((limit > 30) != (gcm_frame_rate_limit > 30)) limit = gcm_frame_rate_limit;
+    return (ticks_per_second + limit - 1) / limit;
 }
 
 void   rsxd_bench_reset(void);
+void   rsxd_guest_sync(void);
 double rsxd_bench_line(char* out, size_t cap, int frames);
 
 static uint32_t* g_bench_us;
@@ -2952,6 +2994,12 @@ typedef struct {
 
 static __declspec(thread) MlaaTrace* mlaa_callback_trace;
 
+int ppu_mlaa_has_input(void){
+    static int on=-1;
+    if(on<0) on=config_advanced("PS3_RSX_WB")?1:0;
+    return on;
+}
+
 /* The guest loop at 0xaca070 advances even on rejection. At 0x1e012748
    the SPURS mask check returns 0x80410905 without setting the signal bit.
    Retry only that submission, never the already accepted jobs. */
@@ -3045,7 +3093,6 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
     LARGE_INTEGER qpf; QueryPerformanceFrequency(&qpf);
     long long vb_period = qpf.QuadPart / 60;
     const int extended_frame_rate = ppu_gcm_extended_frame_rate();
-    const long long flip_period = (qpf.QuadPart + gcm_frame_rate_limit - 1) / gcm_frame_rate_limit;
     long long next_flip_q = 0;
     { const char* e = config_advanced("PS3_VBLANK_MS");
       if(e){ int v=atoi(e); if(v>=4&&v<=33) vb_period = qpf.QuadPart*v/1000; } }
@@ -3115,6 +3162,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
                 uint32_t o=get, callret=0; int guard=0, stalled=0;
                 uint64_t acq_spin_q=0;
                 park_ea=0;
+                rsxd_guest_sync();
                 static uint32_t sem_off;
                 static uint32_t stall_hdr; static DWORD stall_since;
                 static uint32_t jts_off; static DWORD jts_since;
@@ -3171,6 +3219,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
                     for(uint32_t i=0;i<cnt && o!=put;i++,o+=4,aea+=4,arun-=4){
                         if(arun<4){ aea=gcm_ioff2ea_run(o,&arun); if(!aea) break; }
                         uint32_t arg=PPU_LW(g_base,aea), m=mth+(ni?0:i*4);
+                        if(m==0x050||m==0x068||m==0x06c||m==0x1d70||m==0x1d74||m==0xeb00) rsxd_guest_sync();
                         if(m==0x050){ PPU_STW(g_base,gcm_ctrl_ea+8,arg); }
                         else if(m==0x064||m==0x1d6c) sem_off=arg;
                         else if(m==0x068){
@@ -3279,7 +3328,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
         int flip_due = extended_frame_rate ? qnow.QuadPart >= next_flip_q
                                            : gcm_flip_mode != 2 || vb_now;
         if(flip_due && InterlockedExchange(&gcm_flip_pending,0)){
-            next_flip_q = qnow.QuadPart + flip_period;
+            next_flip_q = qnow.QuadPart + gcm_flip_period(qpf.QuadPart);
             gcm_flip_status=0;
             DWORD tq = gcm_flip_queued_t;
             DWORD tf0 = GetTickCount();
@@ -3687,6 +3736,7 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
             pad_stick(sp.rx,sp.ry,(int)rdz,rsn,rcv,&rx,&ry);
         }
     }
+    menu_pad_input(d1, d2, lx, ly);
     if(focused){
         #define KD(vk) (GetAsyncKeyState(vk) & 0x8000)
         if(KD(VK_RETURN)) d1 |= 1u<<3;
@@ -3704,6 +3754,16 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
         if(KD('I')) ry = 0;   if(KD('K')) ry = 255;
         if(KD('J')) rx = 0;   if(KD('L')) rx = 255;
         #undef KD
+    }
+    static uint16_t held_d1, held_d2;
+    if(menu_is_open()){
+        held_d1 = d1; held_d2 = d2;
+        d1 = d2 = 0;
+        lx = ly = rx = ry = 0x80;
+        trig[0] = trig[1] = 0;
+    } else {
+        held_d1 &= d1; held_d2 &= d2;
+        d1 &= ~held_d1; d2 &= ~held_d2;
     }
     w[0]=0; w[1]=0; w[2]=d1; w[3]=d2;
     w[4]=(uint16_t)rx; w[5]=(uint16_t)ry; w[6]=(uint16_t)lx; w[7]=(uint16_t)ly;
@@ -5001,9 +5061,8 @@ static int spu_intr_route(SpuThread* st, uint32_t intr, uint32_t data1){
             if(g_evfprof>0){ int hw=0; for(int i=0;i<6;i++) if(f->w[i].tid){hw=1;break;}
                 if(hw){ LARGE_INTEGER q; QueryPerformanceCounter(&q); f->p_set_qpc=q.QuadPart; } }
             WakeAllConditionVariable(&f->cv); LeaveCriticalSection(&f->cs);
-            if(event_log && (k<=32||(k%32)==0))
-                fprintf(stderr,"[SPU-EVF] %lu set id=0x%x bit=%u (n=%ld)\n",
-                        (unsigned long)GetTickCount(),data1,bit,k);
+            if(event_log && (k<=32||(k%4096)==0)) fprintf(stderr,"[SPU-EVF] %lu set id=0x%x bit=%u (n=%ld)\n",
+                                  (unsigned long)GetTickCount(),data1,bit,k);
         } else if (event_log && k<=32)
             fprintf(stderr,"[SPU-EVF] set id=0x%x bit=%u: no such flag\n",data1,bit);
         return 1;

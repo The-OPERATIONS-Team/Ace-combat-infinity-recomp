@@ -49,7 +49,7 @@ int dres_vs(uint32_t* out, int cap){
     return spvm_finish(&m,entry,SpvEMVertex,iface,3,0,out,cap);
 }
 
-int dres_fs(uint32_t* out, int cap, int mode){
+int dres_fs(uint32_t* out, int cap, int mode, int layered, int stereo){
     int fixed_point=(mode==1);
     SpvMod m; spvm_init(&m);
     uint32_t p_in=spvm_ptr(&m,SpvSCInput,m.t_vf[4]);
@@ -61,7 +61,7 @@ int dres_fs(uint32_t* out, int cap, int mode){
     { uint32_t a[]={p_out,v_out,SpvSCOutput}; spvm_g(&m,SpvOpVariable,a,3); }
     { uint32_t a[]={v_out,SpvDecLocation,0}; spvm_d(&m,SpvOpDecorate,a,3); }
     uint32_t t_img=spvm_id(&m);
-    { uint32_t a[]={t_img,m.t_f32,1,0,0,0,1,0}; spvm_g(&m,SpvOpTypeImage,a,8); }
+    { uint32_t a[]={t_img,m.t_f32,1,0,layered!=0,0,1,0}; spvm_g(&m,SpvOpTypeImage,a,8); }
     uint32_t t_simg=spvm_id(&m);
     { uint32_t a[]={t_simg,t_img}; spvm_g(&m,SpvOpTypeSampledImage,a,2); }
     uint32_t p_uc=spvm_ptr(&m,SpvSCUniformConstant,t_simg);
@@ -69,24 +69,26 @@ int dres_fs(uint32_t* out, int cap, int mode){
     { uint32_t a[]={p_uc,v_img,SpvSCUniformConstant}; spvm_g(&m,SpvOpVariable,a,3); }
     { uint32_t a[]={v_img,SpvDecDescriptorSet,0}; spvm_d(&m,SpvOpDecorate,a,3); }
     { uint32_t a[]={v_img,SpvDecBinding,8}; spvm_d(&m,SpvOpDecorate,a,3); }
+    uint32_t v_view=stereo?spvm_view_index(&m,1):0;
 
     uint32_t entry=spvm_id(&m);
     { uint32_t a[]={m.t_void,entry,0,m.t_fnvoid}; spvm_b(&m,SpvOpFunction,a,4); }
     { uint32_t lbl=spvm_id(&m); uint32_t a[]={lbl}; spvm_b(&m,SpvOpLabel,a,1); }
     uint32_t uv4=spvb_load(&m,m.t_vf[4],v_uv);
     uint32_t ux=spvb_extract(&m,m.t_f32,uv4,0), uy=spvb_extract(&m,m.t_f32,uv4,1);
+    uint32_t layer=v_view?spvb_un(&m,SpvOpConvertSToF,m.t_f32,spvb_load(&m,m.t_i32,v_view)):spvm_cf(&m,0.0f);
     uint32_t uv=spvm_id(&m);
-    { uint32_t a[]={m.t_vf[2],uv,ux,uy}; spvm_b(&m,SpvOpCompositeConstruct,a,4); }
+    { uint32_t a[]={m.t_vf[layered?3:2],uv,ux,uy,layer}; spvm_b(&m,SpvOpCompositeConstruct,a,layered?5:4); }
     uint32_t img=spvb_load(&m,t_simg,v_img);
     uint32_t s=spvm_id(&m);
     { uint32_t a[]={m.t_vf[4],s,img,uv}; spvm_b(&m,SpvOpImageSampleImplicitLod,a,4); }
     uint32_t d=spvb_extract(&m,m.t_f32,s,0);
-    if(mode==2){
-        spvb_store(&m,v_out,spvb_construct4(&m,d,d,d,spvm_cf(&m,1.0f)));
+    if(mode>=2){
+        spvb_store(&m,v_out,mode==3?s:spvb_construct4(&m,d,d,d,spvm_cf(&m,1.0f)));
         { uint32_t a[1]; spvm_b(&m,SpvOpReturn,a,0); }
         { uint32_t a[1]; spvm_b(&m,SpvOpFunctionEnd,a,0); }
-        uint32_t iface2[2]={v_uv,v_out};
-        return spvm_finish(&m,entry,SpvEMFragment,iface2,2,0,out,cap);
+        uint32_t iface2[3]={v_uv,v_out,v_view};
+        return spvm_finish(&m,entry,SpvEMFragment,iface2,v_view?3:2,0,out,cap);
     }
     uint32_t top,hi,lo;
     if(fixed_point){
@@ -120,6 +122,6 @@ int dres_fs(uint32_t* out, int cap, int mode){
     spvb_store(&m,v_out,spvb_construct4(&m,g,b,b,r));
     { uint32_t a[1]; spvm_b(&m,SpvOpReturn,a,0); }
     { uint32_t a[1]; spvm_b(&m,SpvOpFunctionEnd,a,0); }
-    uint32_t iface[2]={v_uv,v_out};
-    return spvm_finish(&m,entry,SpvEMFragment,iface,2,0,out,cap);
+    uint32_t iface[3]={v_uv,v_out,v_view};
+    return spvm_finish(&m,entry,SpvEMFragment,iface,v_view?3:2,0,out,cap);
 }

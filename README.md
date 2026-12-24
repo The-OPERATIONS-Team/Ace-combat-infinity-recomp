@@ -1,4 +1,4 @@
-# ACE COMBAT INFINITY static recompilation
+# Operation eternal liberation static recompilation
 
 A static recompilation of the PS3 version of ACE COMBAT INFINITY (NPUB31347) to native x86-64 Windows code.
 
@@ -83,7 +83,8 @@ This is the long step: around 10 to 15 minutes on a 12-thread CPU. The SPU job f
 
 If you downloaded a release, follow the `README.txt` that comes with it. You only need your decrypted `EBOOT.ELF` and the game's `USRDIR` folder.
 
-Copy `config.example.ini` to `config.ini` next to `game.exe`. Set `[Game] UsrDir` to the absolute path of your game's `USRDIR` folder, or leave it blank to use `game\USRDIR` next to the executable. Leave `[Game] Eboot` blank to use `game\EBOOT.ELF` or the path supplied when generating the sources. To capture the runtime diagnostics, run:
+Copy `config.example.ini` to `config.ini` next to `game.exe`. Set `[Game] UsrDir` to the absolute path of your game's `USRDIR` folder, or leave it blank to use `game\USRDIR` next to the executable. Leave `[Game] Eboot` blank to use `game\EBOOT.ELF` or the path supplied when generating the sources.
+Start `game.exe` directly, for example by double-clicking it. It keeps `cache`, `logs` and `out` in its own folder and writes its log to `logs\run.txt`. To send the log somewhere else, redirect it:
 
 ```
 gen\build\game.exe 2> game.log
@@ -106,6 +107,9 @@ Controllers work through XInput and SDL3, so Xbox pads and a DualShock 4 both wo
 | 1 / 3 | L2 / R2 |
 | Enter | Start |
 | Backspace | Select |
+| F4 | Settings menu |
+
+Press F4 to open the settings menu. It changes the display mode, vertical sync, resolution, frame rate limit, anisotropic filtering and VR settings while the game runs, and saves them to `config.ini` when you close it. Use the arrow keys, the mouse or a controller. The game keeps running behind the menu but does not receive your input.
 
 A few settings in `config.ini`:
 
@@ -114,9 +118,13 @@ A few settings in `config.ini`:
 | `[Game] Fuel` | Sortie tickets granted per refill (default 6). `0` turns the offline fuel patch off |
 | `[Audio] Volume` | Master volume, default `1.0` |
 | `[Input] GamepadForegroundOnly` | `1` requires window focus for gamepads and is the default. `0` allows gamepads to work in the background. Keyboard input always requires focus |
+| `[Video] WindowMode` | `windowed` or `borderless`, which fills the screen. Defaults to `windowed` |
 | `[Video] Present` | `fifo` waits for your monitor's vsync. The default is `mailbox` when the driver offers it |
-| `[Video] RenderScale` | Internal GPU rendering multiplier from `1.0` to `3.0`. The default is `1.0`. `1.5` renders a 1280×720 target at 1920×1080, and `2.0` renders it at 2560×1440 |
+| `[Video] RenderScale` | Internal GPU rendering multiplier from `0.5` to `3.0`. The default is `1.0`. Values below `1.0` lower only the 3D scene, for slow GPUs. `1.5` renders a 1280×720 target at 1920×1080, and `2.0` renders it at 2560×1440 |
 | `[Video] FrameRateLimit` | Rendered frames per second, from `30` to `240`. Defaults to `30`, which uses the original pacing |
+| `[Video] AnisotropicFiltering` | `1` (off) to `16`. Higher values keep the ground sharp when seen from a low angle |
+| `[Video] ShowFps` | `1` displays the frame rate in the upper right corner |
+| `[VR] Enabled` | `1` plays on a VR headset. See [VR](#vr) |
 | `[Optimizations] SPU_LL_ADDRESS_WAIT` | Defaults to 1. Set to 0 for the original SPU event and timer waits. |
 | `[Optimizations] SPU_EVENT_LOG` | Defaults to 0. Set to 1 to log sampled SPU events. |
 | `[Optimizations] SPU_THREAD_PRIORITY` | Defaults to `-1` (below normal). Set to `0` for normal priority. |
@@ -128,11 +136,30 @@ The optimization and rendering settings above also accept legacy entries in `[Ad
 
 Put other runtime and replay diagnostic settings under `[Advanced]`. Use their previous names without the `PS3_` prefix, for example `RSXTRACE = 1`. For switches enabled by the presence of a value, leave the value blank to disable them. Put comments on separate lines.
 
-Restart the game after changing `RenderScale`. The multiplier applies to GPU render targets in RSX local memory. SPU MLAA and CPU-visible buffers use the game's original dimensions and pitch. The resizable window displays the rendered frame at its current size.
+The `RenderScale` multiplier applies to GPU render targets in RSX local memory. SPU MLAA and CPU-visible buffers use the game's original dimensions and pitch. The resizable window displays the rendered frame at its current size.
 
-Set `FrameRateLimit = 60` under `[Video]` and restart to allow up to 60 rendered frames per second. The game continues to measure simulation time in real seconds. Frame-based menu animation uses the original 30 FPS timing. The achieved rate depends on the scene, hardware, and Vulkan presentation mode.
+Set the frame rate limit to 60 to allow up to 60 rendered frames per second. Going from 30 to a higher limit, or back to 30, needs a restart. The game continues to measure simulation time in real seconds. In-game cutscenes and frame-based menu animation use the original 30 FPS timing. The achieved rate depends on the scene, hardware, and Vulkan presentation mode.
 
-F8 writes a full state snapshot to `out/` and F9 starts or stops a gameplay capture that `rsxreplay` can play back. Both are for debugging.
+F8 writes a full state snapshot to `out/` and F9 starts or stops a gameplay capture that `rsxreplay` can play back. Each capture is saved as its own `out/rec_<date>_<time>.rsxc` file. Both are for debugging.
+
+### VR
+
+VR mode is optional and works through OpenXR, so it needs a headset with an OpenXR runtime such as SteamVR, Virtual Desktop or Meta Quest Link. Connect the headset, turn on `VR Mode` in the F4 menu and restart the game. Without a headset the game starts normally on the monitor.
+
+| Setting | Effect |
+| --- | --- |
+| `[VR] View` | `immersive` places you inside the scene and follows your head. `screen` shows the game on a large 3D screen |
+| `[VR] WorldScale` | `0.25` to `4.0`. Lower values make the world look smaller and strengthen the 3D effect |
+| `[VR] HudDistance` | Distance to the HUD, menus and screen in meters, from `1` to `50`. Defaults to `10` |
+| `[VR] HudSize` | `0.5` to `2.0`. Defaults to `1.0`. Target markers stay on their targets at every size |
+
+In the immersive view the game camera follows your head, so anything that depends on where the camera points works by looking at it. The right stick still turns the camera, and your head movement is added to it. The camera sway when you accelerate or brake is off in this view.
+
+Movies, loading screens and zoomed views always appear on the 3D screen. `Recenter View` in the F4 menu makes the direction you face the new front.
+
+Set the frame rate limit to your headset's refresh rate or as close as your PC can hold. Head movement stays smooth below that, but moving objects do not. The scene covers a much wider view than on a monitor, so a higher resolution helps more than usual.
+
+In the immersive view the game draws buildings, terrain and trees wherever you look, which takes more processor time than playing on a monitor. Shadows are only calculated for the middle of your view, so some are missing towards the edges. The `screen` view does not have this problem.
 
 ### RPCN sign-in
 
@@ -185,17 +212,6 @@ Online play uses IPv4 UDP port 3658 for both RPCN endpoint registration (server 
 The runtime honors explicit Matching2 signaling options. When the game registers a signaling callback without providing a topology, room creation requests a mesh. The log reports UDP registration, peer establishment (`0x5102`) and disconnection (`0x5101`). Room search uses sceNpSignaling to resolve the owner through RPCN, then exchanges probe datagrams over the verified SIGN connection before joining. Lobby traffic uses RPCS3-compatible U2S0 streams on the same UDP socket. The log distinguishes RPCN membership ([NP2]), peer establishment ([P2P]) and stream negotiation ([U2S]). There is no relay fallback.
 
 On the same machine, ACI caches its IPv4 address pair before resolving the room host. The runtime refreshes that pair before the pre-join probe after switching to loopback. The RPCS3 host can then match the probe and the lobby stream to the guest's member slot and send its room status. A recompiled guest and a co-resident RPCS3 host reached the two-player lobby in a live test.
-
-The integration test uses two processes with separate accounts and loopback addresses. It exercises room search, join notifications, local member attribute 0x59, signaling callbacks, mapped and peer addresses, bidirectional datagrams, bidirectional streams, and room exit.
-
-Use a disposable RPCN protocol 32 server directory containing `rpcn.exe` and `cert.pem`. Configure 127.0.0.1 TCP 43133, UDP 3657, account creation, and world 65537 for NPWR04428_00. The test starts and stops the server and creates two accounts in its database. Run from a Windows developer shell with Clang and Python, keeping assertions enabled.
-
-```powershell
-New-Item -ItemType Directory -Force Build/Temp
-clang -std=c11 -Igen gen/config.c gen/rpcn.c gen/rpcn_password.c gen/game_matching.c gen/game_p2p.c tests/p2p-probe.c -o Build/Temp/p2p-probe.exe -lws2_32 -lsecur32 -lcrypt32 -lbcrypt
-python tests/test-p2p.py Build/Temp/http-integration/rpcn Build/Temp/p2p-probe.exe
-python tests/test-p2p.py Build/Temp/http-integration/rpcn Build/Temp/p2p-probe.exe default-mesh
-```
 
 ## Legal
 

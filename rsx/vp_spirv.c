@@ -1,6 +1,7 @@
 #include "vp_spirv.h"
 #include "vp_decode.h"
 #include "spv.h"
+#include "vr.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -24,12 +25,30 @@ typedef struct {
     uint32_t v_pc, v_skip, v_iter;
     uint32_t b_true, b_false;
     uint32_t pred, pred4;
+    uint32_t eye_ubo, eye, eye_row;
     const VpProgram* prog;
 } VpCtx;
 
 static uint32_t fnvar(VpCtx* c, uint32_t* slot){
     if(*slot) return *slot;
     return *slot;
+}
+
+static uint32_t eye_vector(VpCtx* c, uint32_t index){
+    SpvMod* m=&c->m;
+    uint32_t ptr=spvm_id(m);
+    uint32_t a[]={c->p_uni_v4,ptr,c->eye_ubo,spvm_ci(m,0),index};
+    spvm_b(m,SpvOpAccessChain,a,5);
+    return spvb_load(m,m->t_vf[4],ptr);
+}
+
+static uint32_t eye_matrix_row(VpCtx* c, uint32_t constant){
+    for(int i=0;i<c->prog->nmatrix;i++){
+        uint32_t row=constant-c->prog->matrix[i];
+        if(row<4) return eye_vector(c,spvb_bin(&c->m,SpvOpIAdd,c->m.t_i32,c->eye_row,
+                                               spvm_ci(&c->m,i*4+(int32_t)row)));
+    }
+    return 0;
 }
 
 static uint32_t load_src(VpCtx* c, const VpInstr* in, int slot){
@@ -47,6 +66,7 @@ static uint32_t load_src(VpCtx* c, const VpInstr* in, int slot){
         break; }
     case VP_SRC_CONST:{
         uint32_t idx;
+        if(c->eye_ubo&&!in->index_const&&(v=eye_matrix_row(c,in->const_idx))) break;
         if(in->index_const){
             uint32_t av=spvb_load(m,m->t_vf[4],c->v_a[in->addr_reg1]);
             uint32_t comp=spvb_extract(m,m->t_f32,av,in->addr_swz);
@@ -176,6 +196,38 @@ static uint32_t dot_helper(SpvMod* m, uint32_t a, uint32_t b, int ncomp){
     { uint32_t ar[]={m->t_f32,d,a3,b3}; spvm_b(m,SpvOpDot,ar,4); }
     return d;
 }
+static uint32_t place_on_plane(VpCtx* c, uint32_t pos, uint32_t v_pv, uint32_t p_out_f){
+    SpvMod* m=&c->m;
+    uint32_t first=spvb_bin(m,SpvOpIAdd,m->t_i32,spvm_ci(m,2*VR_MATRICES*4),
+                            spvb_bin(m,SpvOpIMul,m->t_i32,c->eye,spvm_ci(m,3)));
+    uint32_t to[3];
+    uint32_t w=spvb_extract(m,m->t_f32,pos,3);
+    uint32_t curve=eye_vector(c,spvm_ci(m,2*VR_MATRICES*4+8));
+    uint32_t reach=spvb_bin(m,SpvOpFMul,m->t_f32,w,w);
+    for(uint32_t i=0;i<2;i++){
+        uint32_t aside=spvb_bin(m,SpvOpFAdd,m->t_f32,
+            spvb_bin(m,SpvOpFMul,m->t_f32,spvb_extract(m,m->t_f32,curve,i),spvb_extract(m,m->t_f32,pos,i)),
+            spvb_bin(m,SpvOpFMul,m->t_f32,spvb_extract(m,m->t_f32,curve,i+2),w));
+        reach=spvb_bin(m,SpvOpFAdd,m->t_f32,reach,spvb_bin(m,SpvOpFMul,m->t_f32,aside,aside));
+    }
+    uint32_t beyond=spvb_bin(m,SpvOpFSub,m->t_f32,spvb_ext1(m,m->t_f32,GlslSqrt,reach),w);
+    uint32_t on_curve=spvb_construct4(m,spvb_extract(m,m->t_f32,pos,0),spvb_extract(m,m->t_f32,pos,1),beyond,w);
+    for(int i=0;i<3;i++)
+        to[i]=dot_helper(m,on_curve,eye_vector(c,spvb_bin(m,SpvOpIAdd,m->t_i32,first,spvm_ci(m,i))),4);
+    uint32_t z=spvb_bin(m,SpvOpFMul,m->t_f32,to[2],
+                        spvb_bin(m,SpvOpFDiv,m->t_f32,spvb_extract(m,m->t_f32,pos,2),w));
+    uint32_t clip=eye_vector(c,spvm_ci(m,2*VR_MATRICES*4+6));
+    for(uint32_t i=0;i<4;i++){
+        uint32_t edge=spvb_bin(m,SpvOpFMul,m->t_f32,spvb_extract(m,m->t_f32,clip,i),w);
+        uint32_t at=spvb_extract(m,m->t_f32,pos,i/2);
+        uint32_t ptr=spvm_id(m);
+        uint32_t a[]={p_out_f,ptr,v_pv,spvm_ci(m,2),spvm_ci(m,(int32_t)i)};
+        spvm_b(m,SpvOpAccessChain,a,5);
+        spvb_store(m,ptr,spvb_bin(m,SpvOpFSub,m->t_f32,(i&1)?edge:at,(i&1)?at:edge));
+    }
+    return spvb_construct4(m,to[0],to[1],z,to[2]);
+}
+
 static uint32_t cmp_set(VpCtx* c, uint16_t op, uint32_t a, uint32_t b){
     SpvMod* m=&c->m;
     uint32_t bv=spvb_bin(m,op,m->t_bv4,a,b);
@@ -270,6 +322,22 @@ int vp_translate(const VpProgram* p, uint32_t* out, int cap,
     { uint32_t ar[]={c->ubo,SpvDecDescriptorSet,0}; spvm_d(m,SpvOpDecorate,ar,3); }
     { uint32_t ar[]={c->ubo,SpvDecBinding,0}; spvm_d(m,SpvOpDecorate,ar,3); }
     c->p_uni_v4=spvm_ptr(m,SpvSCUniform,m->t_vf[4]);
+    uint32_t v_view=0;
+    if(p->stereo){
+        uint32_t t_eyes=spvm_id(m), t_eye_blk=spvm_id(m);
+        { uint32_t ar[]={t_eyes,m->t_vf[4],spvm_cu(m,VR_DRAW_VECTORS)}; spvm_g(m,SpvOpTypeArray,ar,3); }
+        { uint32_t ar[]={t_eyes,SpvDecArrayStride,16}; spvm_d(m,SpvOpDecorate,ar,3); }
+        { uint32_t ar[]={t_eye_blk,t_eyes}; spvm_g(m,SpvOpTypeStruct,ar,2); }
+        { uint32_t ar[]={t_eye_blk,0,SpvDecOffset,0}; spvm_d(m,SpvOpMemberDecorate,ar,4); }
+        { uint32_t ar[]={t_eye_blk,SpvDecBlock}; spvm_d(m,SpvOpDecorate,ar,2); }
+        uint32_t p_eye=spvm_ptr(m,SpvSCUniform,t_eye_blk);
+        c->eye_ubo=spvm_id(m);
+        { uint32_t ar[]={p_eye,c->eye_ubo,SpvSCUniform}; spvm_g(m,SpvOpVariable,ar,3); }
+        { uint32_t ar[]={c->eye_ubo,SpvDecDescriptorSet,0}; spvm_d(m,SpvOpDecorate,ar,3); }
+        { uint32_t ar[]={c->eye_ubo,SpvDecBinding,2}; spvm_d(m,SpvOpDecorate,ar,3); }
+        v_view=spvm_view_index(m,0);
+        iface[nif++]=v_view;
+    }
     uint32_t t_v2i=0;
     if(vtex){
         if(vtex & p->vtex_half_mask){
@@ -293,8 +361,16 @@ int vp_translate(const VpProgram* p, uint32_t* out, int cap,
     }
     c->vtex_used=vtex;
 
+    uint32_t t_clip=0;
+    if(p->plane){
+        spvm_cap(m,SpvCapClipDistance);
+        uint32_t four=spvm_cu(m,4);
+        t_clip=spvm_id(m);
+        uint32_t ar[]={t_clip,m->t_f32,four}; spvm_g(m,SpvOpTypeArray,ar,3);
+    }
     uint32_t t_pv=spvm_id(m);
-    { uint32_t ar[]={t_pv,m->t_vf[4],m->t_f32}; spvm_g(m,SpvOpTypeStruct,ar,3); }
+    { uint32_t ar[]={t_pv,m->t_vf[4],m->t_f32,t_clip}; spvm_g(m,SpvOpTypeStruct,ar,t_clip?4:3); }
+    if(t_clip){ uint32_t ar[]={t_pv,2,SpvDecBuiltIn,SpvBIClipDistance}; spvm_d(m,SpvOpMemberDecorate,ar,4); }
     { uint32_t ar[]={t_pv,0,SpvDecBuiltIn,SpvBIPosition}; spvm_d(m,SpvOpMemberDecorate,ar,4); }
     { uint32_t ar[]={t_pv,1,SpvDecBuiltIn,SpvBIPointSize}; spvm_d(m,SpvOpMemberDecorate,ar,4); }
     { uint32_t ar[]={t_pv,SpvDecBlock}; spvm_d(m,SpvOpDecorate,ar,2); }
@@ -344,6 +420,10 @@ int vp_translate(const VpProgram* p, uint32_t* out, int cap,
         { uint32_t ar[]={m->t_bool,c->b_true}; spvm_g(m,SpvOpConstantTrue,ar,2); }
         c->b_false=spvm_id(m);
         { uint32_t ar[]={m->t_bool,c->b_false}; spvm_g(m,SpvOpConstantFalse,ar,2); }
+    }
+    if(v_view){
+        c->eye=spvb_load(m,m->t_i32,v_view);
+        c->eye_row=spvb_bin(m,SpvOpIMul,m->t_i32,c->eye,spvm_ci(m,VR_MATRICES*4));
     }
     c->zero4=spvm_cf4(m,0,0,0,0);
     uint32_t odef=spvm_cf4(m,0,0,0,1);
@@ -549,6 +629,7 @@ int vp_translate(const VpProgram* p, uint32_t* out, int cap,
     }
 
     { uint32_t pos=spvb_load(m,m->t_vf[4],c->v_o[0]);
+      if(p->plane) pos=place_on_plane(c,pos,v_pv,spvm_ptr(m,SpvSCOutput,m->t_f32));
       uint32_t ptr=spvm_id(m);
       uint32_t ar[]={spvm_ptr(m,SpvSCOutput,m->t_vf[4]),ptr,v_pv,spvm_ci(m,0)};
       spvm_b(m,SpvOpAccessChain,ar,4);
@@ -559,6 +640,9 @@ int vp_translate(const VpProgram* p, uint32_t* out, int cap,
           ps=spvb_extract(m,m->t_f32,spvb_load(m,m->t_vf[4],c->v_o[6]),0);
           if(p->point_scale!=1.0f)
               ps=spvb_bin(m,SpvOpFMul,m->t_f32,ps,spvm_cf(m,p->point_scale));
+          if(c->eye_ubo)
+              ps=spvb_bin(m,SpvOpFMul,m->t_f32,ps,
+                          spvb_extract(m,m->t_f32,eye_vector(c,spvm_ci(m,2*VR_MATRICES*4+7)),0));
           ps=spvb_ext3(m,m->t_f32,GlslFClamp,ps,spvm_cf(m,1.0f),spvm_cf(m,p->point_size_limit));
       }
       uint32_t ptr=spvm_id(m);

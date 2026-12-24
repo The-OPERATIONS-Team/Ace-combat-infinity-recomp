@@ -1,5 +1,9 @@
 #include "config.h"
 #include "vk_present.h"
+#include "menu.h"
+#include "overlay.h"
+#include "settings.h"
+#include "xr.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +25,10 @@ static VkDevice         g_dev;
 static uint32_t         g_qfam;
 static VkQueue          g_q;
 static int              g_mirror_clamp;
+static int g_have_bc;
 static float            g_point_size_max=1.0f;
+static float            g_max_anisotropy=1.0f;
+static int              g_vr;
 #define NPFRAME 2
 static VkCommandPool    g_cmdpool;
 static VkCommandBuffer  g_cmd[NPFRAME];
@@ -36,6 +43,10 @@ static VkFormat         g_swap_fmt;
 static VkExtent2D       g_swap_ext;
 static uint32_t         g_swap_n;
 static VkImage          g_swap_img[8];
+static int              g_swap_stale;
+static int              g_swap_mode=-1;
+static int              g_window_mode=WINDOW_WINDOWED;
+static VkRect2D         g_picture;
 
 static VkBuffer         g_stage_buf;
 static VkDeviceMemory   g_stage_mem;
@@ -56,13 +67,26 @@ static uint32_t find_mem_type(uint32_t bits, VkMemoryPropertyFlags want){
     return UINT32_MAX;
 }
 
+static void wait_idle(void){
+    xr_lock();
+    vkQueueWaitIdle(g_q);
+    xr_unlock();
+}
+
+static uint32_t headset_queue_count(void){
+    VkQueueFamilyProperties families[16];
+    uint32_t count=16;
+    vkGetPhysicalDeviceQueueFamilyProperties(g_pdev,&count,families);
+    return g_qfam<count&&families[g_qfam].queueCount>1?2:1;
+}
+
 static int create_swapchain(void){
     VkSurfaceCapabilitiesKHR caps;
     VKCHK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_pdev,g_surf,&caps));
     VkExtent2D ext = caps.currentExtent;
     if(ext.width==UINT32_MAX){ int w,h; SDL_GetWindowSizeInPixels(g_win,&w,&h);
         ext.width=(uint32_t)w; ext.height=(uint32_t)h; }
-    if(ext.width==0||ext.height==0) return 0;
+    if(ext.width==0||ext.height==0) return -1;
 
     uint32_t nfmt=0; VkSurfaceFormatKHR fmts[64];
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_pdev,g_surf,&nfmt,NULL);
@@ -80,11 +104,11 @@ static int create_swapchain(void){
       vkGetPhysicalDeviceSurfacePresentModesKHR(g_pdev,g_surf,&npm,NULL);
       if(npm>16) npm=16;
       vkGetPhysicalDeviceSurfacePresentModesKHR(g_pdev,g_surf,&npm,pms);
-      VkPresentModeKHR want=VK_PRESENT_MODE_MAILBOX_KHR;
-      const char* e=config_get("Video", "Present");
-      if(e&&!_stricmp(e,"fifo")) want=VK_PRESENT_MODE_FIFO_KHR;
-      if(e&&!_stricmp(e,"immediate")) want=VK_PRESENT_MODE_IMMEDIATE_KHR;
-      for(uint32_t i=0;i<npm;i++) if(pms[i]==want) pm=want; }
+      g_swap_mode=settings_get(SETTING_PRESENT);
+      VkPresentModeKHR want=g_swap_mode==PRESENT_FIFO&&!g_vr?VK_PRESENT_MODE_FIFO_KHR
+          :g_swap_mode==PRESENT_IMMEDIATE?VK_PRESENT_MODE_IMMEDIATE_KHR
+          :VK_PRESENT_MODE_MAILBOX_KHR;
+      for(uint32_t i=0;i<npm;i++) if(pms[i]==want||(g_vr&&pm!=want&&pms[i]==VK_PRESENT_MODE_IMMEDIATE_KHR)) pm=pms[i]; }
 
     VkSwapchainKHR old=g_swap;
     VkSwapchainCreateInfoKHR sci={ .sType=VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -107,7 +131,7 @@ static int create_swapchain(void){
     VkResult gr=vkGetSwapchainImagesKHR(g_dev,g_swap,&g_swap_n,g_swap_img);
     if(gr!=VK_SUCCESS&&gr!=VK_INCOMPLETE){
         fprintf(stderr,"[RSXVK] vkGetSwapchainImagesKHR -> %d\n",(int)gr); return 0; }
-    vkDeviceWaitIdle(g_dev);
+    wait_idle();
     for(int i=0;i<NPFRAME;i++){
         if(g_sem_acq[i]) vkDestroySemaphore(g_dev,g_sem_acq[i],NULL);
         g_sem_acq[i]=VK_NULL_HANDLE;
@@ -126,14 +150,26 @@ static int create_swapchain(void){
             ext.width,ext.height,(int)g_swap_fmt,g_swap_n,
             pm==VK_PRESENT_MODE_MAILBOX_KHR?"mailbox":
             pm==VK_PRESENT_MODE_IMMEDIATE_KHR?"immediate":"fifo");
+    if(!overlay_set_targets(g_pdev,g_dev,g_swap_fmt,g_swap_img,g_swap_n,ext))
+        fprintf(stderr,"[RSXVK] the settings menu cannot be drawn\n");
     return 1;
+}
+
+static int rebuild_swapchain(void){
+    wait_idle();
+    for(int i=0;i<NPFRAME;i++) if(g_pf_used[i]){
+        vkResetFences(g_dev,1,&g_fence[i]); g_pf_used[i]=0; }
+    int made=create_swapchain();
+    if(!made) g_state=-1;
+    g_swap_stale=made<=0;
+    return made>0;
 }
 
 static void present_retire(int i);
 
 static int ensure_src(uint32_t w, uint32_t h){
     if(g_src_img && g_src_w==w && g_src_h==h) return 1;
-    vkDeviceWaitIdle(g_dev);
+    wait_idle();
     for(int i=0;i<NPFRAME;i++) if(g_pf_used[i]){
         vkResetFences(g_dev,1,&g_fence[i]); g_pf_used[i]=0; }
     if(g_src_img){ vkDestroyImage(g_dev,g_src_img,NULL); vkFreeMemory(g_dev,g_src_mem,NULL);
@@ -178,6 +214,51 @@ static int ensure_src(uint32_t w, uint32_t h){
     return 1;
 }
 
+static void apply_window_mode(void){
+    int mode=settings_get(SETTING_WINDOW);
+    if(mode!=g_window_mode){
+        g_window_mode=mode;
+        SDL_SetWindowFullscreen(g_win,mode==WINDOW_BORDERLESS);
+        g_swap_stale=1;
+    }
+    static int hidden;
+    int hide=mode==WINDOW_BORDERLESS&&!menu_is_open();
+    if(hide!=hidden){
+        hidden=hide;
+        if(hide) SDL_HideCursor(); else SDL_ShowCursor();
+    }
+}
+
+static int pick_device(const VkPhysicalDevice* devices, uint32_t count, VkPhysicalDevice only){
+    int best=-1, best_score=-1;
+    for(uint32_t i=0;i<count;i++){
+        if(only&&devices[i]!=only) continue;
+        VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(devices[i],&pp);
+        uint32_t nqf=32; VkQueueFamilyProperties qf[32];
+        vkGetPhysicalDeviceQueueFamilyProperties(devices[i],&nqf,qf);
+        for(uint32_t f=0;f<nqf;f++){
+            VkBool32 pres=0;
+            vkGetPhysicalDeviceSurfaceSupportKHR(devices[i],f,g_surf,&pres);
+            if((qf[f].queueFlags&VK_QUEUE_GRAPHICS_BIT) && pres){
+                int score=(pp.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)?2:1;
+                if(score>best_score){ best_score=score; best=(int)i; g_qfam=f; }
+                break;
+            }
+        }
+    }
+    return best;
+}
+
+static int supports_vr(VkPhysicalDevice device){
+    VkPhysicalDeviceMultiviewFeatures views={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
+    VkPhysicalDeviceFeatures2 features={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,.pNext=&views};
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(device,&properties);
+    if(properties.apiVersion<VK_API_VERSION_1_1) return 0;
+    vkGetPhysicalDeviceFeatures2(device,&features);
+    return views.multiview&&features.features.shaderClipDistance&&properties.limits.maxClipDistances>=4;
+}
+
 int rsxvk_init(void){
     if(g_state) return g_state>0;
     g_state=-1;
@@ -202,28 +283,26 @@ int rsxvk_init(void){
     VkInstanceCreateInfo ici={ .sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo=&ai, .enabledLayerCount=nlayers, .ppEnabledLayerNames=layers,
         .enabledExtensionCount=next, .ppEnabledExtensionNames=sdlext };
-    VKCHK(vkCreateInstance(&ici,NULL,&g_inst));
+    int vr_instance=settings_get(SETTING_VR)&&xr_start();
+    if(vr_instance&&!xr_create_instance(&ici,&g_inst)){
+        xr_give_up("Session failed");
+        g_inst=VK_NULL_HANDLE;
+        vr_instance=0;
+    }
+    if(!g_inst) VKCHK(vkCreateInstance(&ici,NULL,&g_inst));
     if(!SDL_Vulkan_CreateSurface(g_win,g_inst,NULL,&g_surf)){
         fprintf(stderr,"[RSXVK] CreateSurface: %s\n",SDL_GetError()); return 0; }
 
     uint32_t npd=16; VkPhysicalDevice pds[16];
     VKCHK(vkEnumeratePhysicalDevices(g_inst,&npd,pds));
     if(!npd){ fprintf(stderr,"[RSXVK] no Vulkan devices\n"); return 0; }
-    int best=-1, best_score=-1;
-    for(uint32_t i=0;i<npd;i++){
-        VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(pds[i],&pp);
-        uint32_t nqf=32; VkQueueFamilyProperties qf[32];
-        vkGetPhysicalDeviceQueueFamilyProperties(pds[i],&nqf,qf);
-        for(uint32_t f=0;f<nqf;f++){
-            VkBool32 pres=0;
-            vkGetPhysicalDeviceSurfaceSupportKHR(pds[i],f,g_surf,&pres);
-            if((qf[f].queueFlags&VK_QUEUE_GRAPHICS_BIT) && pres){
-                int score=(pp.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)?2:1;
-                if(score>best_score){ best_score=score; best=(int)i; g_qfam=f; }
-                break;
-            }
-        }
+    int vr=vr_instance, best=-1;
+    if(vr){
+        VkPhysicalDevice wanted=xr_physical_device(g_inst);
+        if(wanted) best=pick_device(pds,npd,wanted);
+        if(best<0||!supports_vr(pds[best])){ xr_give_up("Unsupported GPU"); vr=0; }
     }
+    if(!vr) best=pick_device(pds,npd,VK_NULL_HANDLE);
     if(best<0){ fprintf(stderr,"[RSXVK] no graphics+present queue\n"); return 0; }
     g_pdev=pds[best];
     VkPhysicalDeviceProperties device_properties;
@@ -234,6 +313,11 @@ int rsxvk_init(void){
     VkPhysicalDeviceFeatures enabled_features={0};
     /* RSX point sprites use shader-written sizes greater than one pixel. */
     enabled_features.largePoints=supported_features.largePoints;
+    enabled_features.textureCompressionBC=supported_features.textureCompressionBC;
+    enabled_features.samplerAnisotropy=supported_features.samplerAnisotropy;
+    if(supported_features.samplerAnisotropy)
+        g_max_anisotropy=device_properties.limits.maxSamplerAnisotropy;
+    g_have_bc=supported_features.textureCompressionBC!=0;
     g_point_size_max=enabled_features.largePoints ? device_properties.limits.pointSizeRange[1] : 1.0f;
     fprintf(stderr,"[RSXVK] largePoints supported=%u enabled=%u range=(%g,%g) step=%g\n",
             supported_features.largePoints,enabled_features.largePoints,
@@ -241,9 +325,9 @@ int rsxvk_init(void){
             device_properties.limits.pointSizeRange[1],
             device_properties.limits.pointSizeGranularity);
 
-    float prio=1.0f;
+    float prio[2]={1.0f,1.0f};
     VkDeviceQueueCreateInfo qci={ .sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex=g_qfam, .queueCount=1, .pQueuePriorities=&prio };
+        .queueFamilyIndex=g_qfam, .queueCount=vr?headset_queue_count():1, .pQueuePriorities=prio };
     const char* devext[4]={ VK_KHR_SWAPCHAIN_EXTENSION_NAME }; uint32_t ndevext=1;
     { uint32_t ne=0;
       if(!vkEnumerateDeviceExtensionProperties(g_pdev,NULL,&ne,NULL)&&ne){
@@ -262,8 +346,24 @@ int rsxvk_init(void){
         .queueCreateInfoCount=1, .pQueueCreateInfos=&qci,
         .pEnabledFeatures=&enabled_features,
         .enabledExtensionCount=ndevext, .ppEnabledExtensionNames=devext };
-    VKCHK(vkCreateDevice(g_pdev,&dci,NULL,&g_dev));
-    vkGetDeviceQueue(g_dev,g_qfam,0,&g_q);
+    VkPhysicalDeviceMultiviewFeatures views={ .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+        .multiview=VK_TRUE };
+    if(vr){
+        dci.pNext=&views;
+        enabled_features.shaderClipDistance=VK_TRUE;
+        if(!xr_create_device(g_pdev,&dci,&g_dev)){
+            xr_give_up("Session failed");
+            g_dev=VK_NULL_HANDLE;
+            dci.pNext=NULL;
+            enabled_features.shaderClipDistance=VK_FALSE;
+            vr=0;
+        }
+    }
+    if(!g_dev) VKCHK(vkCreateDevice(g_pdev,&dci,NULL,&g_dev));
+    VkQueue headset_queue;
+    vkGetDeviceQueue(g_dev,g_qfam,0,&headset_queue);
+    vkGetDeviceQueue(g_dev,g_qfam,qci.queueCount-1,&g_q);
+    g_vr=vr&&xr_open(g_inst,g_pdev,g_dev,g_qfam,headset_queue,g_q);
 
     VkCommandPoolCreateInfo cpci={ .sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex=g_qfam };
@@ -274,7 +374,11 @@ int rsxvk_init(void){
     VKCHK(vkAllocateCommandBuffers(g_dev,&cbai,g_cmd));
     VkFenceCreateInfo fci={ .sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     for(int i=0;i<NPFRAME;i++) VKCHK(vkCreateFence(g_dev,&fci,NULL,&g_fence[i]));
-    if(!create_swapchain()) return 0;
+    menu_init();
+    apply_window_mode();
+    int made=create_swapchain();
+    if(!made) return 0;
+    g_swap_stale=made<0;
     g_state=1;
     fprintf(stderr,"[RSXVK] init OK\n");
     return 1;
@@ -283,9 +387,12 @@ int rsxvk_init(void){
 VkDevice         rsxvk_device(void){ return g_dev; }
 VkPhysicalDevice rsxvk_phys(void){ return g_pdev; }
 float rsxvk_point_size_max(void){ return g_point_size_max; }
+float rsxvk_max_anisotropy(void){ return g_max_anisotropy; }
 VkQueue          rsxvk_queue(void){ return g_q; }
 uint32_t         rsxvk_qfam(void){ return g_qfam; }
 int              rsxvk_have_mirror_clamp(void){ return g_mirror_clamp; }
+int              rsxvk_have_bc(void){ return g_have_bc; }
+int              rsxvk_vr(void){ return g_vr; }
 
 static void img_barrier(VkCommandBuffer cb, VkImage img,
                         VkImageLayout from, VkImageLayout to,
@@ -305,14 +412,29 @@ static void present_retire(int i){
     g_pf_used[i]=0;
 }
 
-static void present_from(VkImage srcimg, uint32_t w, uint32_t h, int upload){
+static void count_frame(void){
+    static Uint64 since;
+    static int frames;
+    static double rate;
+    Uint64 now=SDL_GetTicks();
+    frames++;
+    if(!since) since=now;
+    else if(now-since>=500){
+        rate=frames*1000.0/(double)(now-since);
+        since=now; frames=0;
+    }
+    menu_set_output((int)g_swap_ext.width,(int)g_swap_ext.height,rate);
+}
+
+static void present_from(VkImage srcimg, VkRect2D part, uint32_t w, uint32_t h, int upload){
+    count_frame();
+    if((g_swap_stale||g_swap_mode!=settings_get(SETTING_PRESENT))&&!rebuild_swapchain()) return;
     int slot=g_pf;
     present_retire(slot);
     uint32_t idx=0;
     VkResult r=vkAcquireNextImageKHR(g_dev,g_swap,UINT64_MAX,g_sem_acq[slot],
                                      VK_NULL_HANDLE,&idx);
-    if(r==VK_ERROR_OUT_OF_DATE_KHR){ vkDeviceWaitIdle(g_dev);
-        if(!create_swapchain()) g_state=-1; return; }
+    if(r==VK_ERROR_OUT_OF_DATE_KHR){ rebuild_swapchain(); return; }
     if(r!=VK_SUCCESS && r!=VK_SUBOPTIMAL_KHR){
         fprintf(stderr,"[RSXVK] acquire -> %d\n",(int)r); return; }
     if(idx>=8){ fprintf(stderr,"[RSXVK] swapchain image index %u out of range\n",idx);
@@ -348,14 +470,17 @@ static void present_from(VkImage srcimg, uint32_t w, uint32_t h, int upload){
                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&black,1,&rng);
     }
     VkImageBlit blit={ .srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
-        .srcOffsets={{0,0,0},{(int32_t)w,(int32_t)h,1}},
+        .srcOffsets={{part.offset.x,part.offset.y,0},
+                     {part.offset.x+(int32_t)part.extent.width,part.offset.y+(int32_t)part.extent.height,1}},
         .dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
         .dstOffsets={{x0,y0,0},{x0+(int32_t)bw,y0+(int32_t)bh,1}} };
     vkCmdBlitImage(cb,srcimg,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    g_swap_img[idx],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    1,&blit,VK_FILTER_LINEAR);
-    img_barrier(cb,g_swap_img[idx],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_ACCESS_TRANSFER_WRITE_BIT,0);
+    g_picture=(VkRect2D){{x0,y0},{bw,bh}};
+    if(!overlay_record(cb,slot,idx,g_picture))
+        img_barrier(cb,g_swap_img[idx],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_ACCESS_TRANSFER_WRITE_BIT,0);
     vkEndCommandBuffer(cb);
 
     VkPipelineStageFlags wait_stage=VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -364,19 +489,18 @@ static void present_from(VkImage srcimg, uint32_t w, uint32_t h, int upload){
         .pWaitDstStageMask=&wait_stage,
         .commandBufferCount=1, .pCommandBuffers=&cb,
         .signalSemaphoreCount=1, .pSignalSemaphores=&g_sem_done[idx] };
+    xr_lock();
     vkQueueSubmit(g_q,1,&si,g_fence[slot]);
+    xr_unlock();
     g_pf_used[slot]=1;
     VkPresentInfoKHR pi={ .sType=VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .waitSemaphoreCount=1, .pWaitSemaphores=&g_sem_done[idx],
         .swapchainCount=1, .pSwapchains=&g_swap, .pImageIndices=&idx };
+    xr_lock();
     r=vkQueuePresentKHR(g_q,&pi);
+    xr_unlock();
     g_pf=(slot+1)%NPFRAME;
-    if(r==VK_ERROR_OUT_OF_DATE_KHR||r==VK_SUBOPTIMAL_KHR){
-        vkDeviceWaitIdle(g_dev);
-        for(int i=0;i<NPFRAME;i++) if(g_pf_used[i]){
-            vkResetFences(g_dev,1,&g_fence[i]); g_pf_used[i]=0; }
-        if(!create_swapchain()) g_state=-1;
-    }
+    if(r==VK_ERROR_OUT_OF_DATE_KHR||r==VK_SUBOPTIMAL_KHR) rebuild_swapchain();
 }
 
 static SDL_Gamepad*   g_pad;
@@ -499,12 +623,53 @@ int rsxvk_audio_push(const float* frames, int nframes){
 void rsxvk_audio_ratio(float ratio){ if(g_aout) SDL_SetAudioStreamFrequencyRatio(g_aout,ratio); }
 void rsxvk_audio_clear(void){ if(g_aout) SDL_ClearAudioStream(g_aout); }
 
+static void menu_key(const SDL_KeyboardEvent* e){
+    int moves=0, input=-1;
+    switch(e->key){
+    case SDLK_F4: if(!(e->mod&SDL_KMOD_ALT)) input=MENU_TOGGLE; break;
+    case SDLK_ESCAPE: case SDLK_C: input=MENU_CLOSE; break;
+    case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE: case SDLK_X: input=MENU_SELECT; break;
+    case SDLK_Q: case SDLK_PAGEUP: input=MENU_PREVIOUS; break;
+    case SDLK_E: case SDLK_PAGEDOWN: case SDLK_TAB: input=MENU_NEXT; break;
+    case SDLK_UP: input=MENU_UP; moves=1; break;
+    case SDLK_DOWN: input=MENU_DOWN; moves=1; break;
+    case SDLK_LEFT: input=MENU_LEFT; moves=1; break;
+    case SDLK_RIGHT: input=MENU_RIGHT; moves=1; break;
+    default: break;
+    }
+    if(input>=0&&(moves||!e->repeat)) menu_input((MenuInput)input);
+}
+
+static void menu_mouse(float x, float y, int click){
+    float density=SDL_GetWindowPixelDensity(g_win);
+    if(!g_picture.extent.width||!g_picture.extent.height||density<=0) return;
+    menu_pointer((x*density-g_picture.offset.x)*1280.0f/g_picture.extent.width,
+                 (y*density-g_picture.offset.y)*720.0f/g_picture.extent.height,click);
+}
+
 static void pump_events(void){
     SDL_Event e;
     while(SDL_PollEvent(&e)){
-        if(e.type==SDL_EVENT_QUIT){ fprintf(stderr,"[RSXVK] window closed, exiting\n"); exit(0); }
-        pad_event(&e);
+        switch(e.type){
+        case SDL_EVENT_QUIT:
+            settings_save();
+            xr_close();
+            fprintf(stderr,"[RSXVK] window closed, exiting\n");
+            exit(0);
+        case SDL_EVENT_KEY_DOWN: menu_key(&e.key); break;
+        case SDL_EVENT_MOUSE_MOTION: menu_mouse(e.motion.x,e.motion.y,0); break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            if(e.button.button==SDL_BUTTON_LEFT) menu_mouse(e.button.x,e.button.y,1);
+            if(e.button.button==SDL_BUTTON_RIGHT) menu_mouse(e.button.x,e.button.y,-1);
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            if(e.wheel.y) menu_input(e.wheel.y>0?MENU_RIGHT:MENU_LEFT);
+            break;
+        default: pad_event(&e); break;
+        }
     }
+    menu_update();
+    apply_window_mode();
 }
 
 void rsxvk_set_title(const char* s){
@@ -527,7 +692,7 @@ void rsxvk_pump_tick(void){
     if(g_state<=0) return;
     static Uint64 last;
     Uint64 now=SDL_GetTicks();
-    if(now-last<100) return;
+    if(now-last<(menu_is_open()?10:100)) return;
     last=now;
     pump_events();
 }
@@ -544,11 +709,18 @@ void rsxvk_present(const uint8_t* src, uint32_t w, uint32_t h, uint32_t pitch){
         uint32_t* d=(uint32_t*)((uint8_t*)g_stage_ptr+(size_t)y*w*4);
         for(uint32_t x=0;x<w;x++) d[x]=__builtin_bswap32(s[x]);
     }
-    present_from(g_src_img,w,h,1);
+    present_from(g_src_img,(VkRect2D){{0,0},{w,h}},w,h,1);
+    if(g_vr){
+        VrView view;
+        xr_view(&view);
+        view.immersive=0;
+        xr_share_view(&view);
+        xr_show(g_src_img,w,h,1,&view);
+    }
 }
 
-void rsxvk_present_image(VkImage img, uint32_t w, uint32_t h){
+void rsxvk_present_image(VkImage img, VkRect2D part, uint32_t shape_w, uint32_t shape_h){
     if(g_state<=0) return;
     pump_events();
-    present_from(img,w,h,0);
+    present_from(img,part,shape_w,shape_h,0);
 }

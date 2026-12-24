@@ -2,7 +2,7 @@
 #include <stdint.h>
 
 enum {
-    SpvOpExtInstImport=11, SpvOpExtInst=12, SpvOpMemoryModel=14,
+    SpvOpExtension=10, SpvOpExtInstImport=11, SpvOpExtInst=12, SpvOpMemoryModel=14,
     SpvOpEntryPoint=15, SpvOpExecutionMode=16, SpvOpCapability=17,
     SpvOpTypeVoid=19, SpvOpTypeBool=20, SpvOpTypeInt=21, SpvOpTypeFloat=22,
     SpvOpTypeVector=23, SpvOpTypeImage=25, SpvOpTypeSampledImage=27,
@@ -39,7 +39,7 @@ enum {
 };
 enum {
     GlslFAbs=4, GlslFSign=6, GlslFloor=8, GlslFract=10, GlslSin=13, GlslCos=14,
-    GlslPow=26, GlslExp2=29, GlslLog2=30, GlslInverseSqrt=32, GlslFMin=37,
+    GlslPow=26, GlslExp2=29, GlslLog2=30, GlslSqrt=31, GlslInverseSqrt=32, GlslFMin=37,
     GlslFMax=40, GlslFClamp=43, GlslFMix=46,
     GlslPackSnorm4x8=54, GlslPackUnorm4x8=55, GlslPackUnorm2x16=57,
     GlslPackHalf2x16=58, GlslUnpackUnorm2x16=61, GlslUnpackHalf2x16=62,
@@ -48,13 +48,13 @@ enum {
 enum { SpvImgBias=0x1, SpvImgLod=0x2, SpvImgGrad=0x4 };
 enum { SpvSCUniformConstant=0, SpvSCInput=1, SpvSCUniform=2, SpvSCOutput=3,
        SpvSCFunction=7, SpvSCPushConstant=9 };
-enum { SpvDecBlock=2, SpvDecBufferBlock=3, SpvDecArrayStride=6, SpvDecBuiltIn=11,
+enum { SpvDecBlock=2, SpvDecBufferBlock=3, SpvDecArrayStride=6, SpvDecBuiltIn=11, SpvDecFlat=14,
        SpvDecLocation=30, SpvDecBinding=33, SpvDecDescriptorSet=34, SpvDecOffset=35 };
-enum { SpvBIPosition=0, SpvBIPointSize=1, SpvBIFragCoord=15, SpvBIFragDepth=22,
-       SpvBIFrontFacing=17, SpvBIPointCoord=16 };
+enum { SpvBIPosition=0, SpvBIPointSize=1, SpvBIClipDistance=3, SpvBIFragCoord=15, SpvBIFragDepth=22,
+       SpvBIFrontFacing=17, SpvBIPointCoord=16, SpvBIViewIndex=4440 };
 enum { SpvEMVertex=0, SpvEMFragment=4 };
 enum { SpvExecOriginUpperLeft=7, SpvExecDepthReplacing=12 };
-enum { SpvCapImageQuery=50 };
+enum { SpvCapClipDistance=32, SpvCapImageQuery=50, SpvCapMultiView=4439 };
 
 #define SPVM_GLOB 32768
 #define SPVM_DECO 8192
@@ -68,6 +68,7 @@ typedef struct {
     uint32_t next_id, glsl;
     int fail;
     uint32_t xcap[8]; int nxcap;
+    int multiview;
     uint32_t t_void, t_fnvoid, t_bool, t_f32, t_i32, t_u32;
     uint32_t t_vf[5];
     uint32_t t_bv4;
@@ -80,6 +81,7 @@ typedef struct {
 void     spvm_init(SpvMod* m);
 uint32_t spvm_id(SpvMod* m);
 void     spvm_cap(SpvMod* m, uint32_t capability);
+uint32_t spvm_view_index(SpvMod* m, int flat);
 void spvm_g(SpvMod* m, uint16_t op, const uint32_t* a, int n);
 void spvm_d(SpvMod* m, uint16_t op, const uint32_t* a, int n);
 void spvm_b(SpvMod* m, uint16_t op, const uint32_t* a, int n);
