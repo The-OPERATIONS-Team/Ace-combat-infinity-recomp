@@ -190,7 +190,10 @@ TssDir = D:\RPCS3\portable\tss
 
 [GameServer]
 Url = http://127.0.0.1:43180
+UseSystemProxy = 0
 ```
+
+Game server requests connect directly by default. Set `UseSystemProxy = 1` to use Windows proxy settings after restarting the game. RPCN is unaffected.
 
 The client sends the game's HTTP requests to this base URL, including the RPCN-issued ticket in `/Wind/authorize`. For an HTTPS origin the certificate must be trusted by Windows. Leave both `[RPCN] Host` and `[GameServer] Url` blank to play offline.
 

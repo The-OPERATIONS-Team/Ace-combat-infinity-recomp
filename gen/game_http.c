@@ -71,12 +71,11 @@ static BOOL CALLBACK init_origin(PINIT_ONCE once, PVOID param, PVOID* context)
             return TRUE;
         }
     }
-    HINTERNET session = WinHttpOpen(L"ACI-CN-Recomp", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    const char* proxy = config_get("GameServer", "UseSystemProxy");
+    int use_proxy = proxy && !strcmp(proxy, "1");
+    DWORD access = use_proxy ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY;
+    HINTERNET session = WinHttpOpen(L"ACI-CN-Recomp", access,
                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) {
-        session = WinHttpOpen(L"ACI-CN-Recomp", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    }
     if (session && WinHttpSetTimeouts(session, 5000, 5000, 10000, 15000)) {
         connection = WinHttpConnect(session, host, parts.nPort, 0);
     }
@@ -86,7 +85,7 @@ static BOOL CALLBACK init_origin(PINIT_ONCE once, PVOID param, PVOID* context)
         return TRUE;
     }
     if (parts.nScheme == INTERNET_SCHEME_HTTPS) request_flags |= WINHTTP_FLAG_SECURE;
-    fprintf(stderr, "[HTTP] Game server %s\n", value);
+    fprintf(stderr, "[HTTP] Game server %s (%s)\n", value, use_proxy ? "system proxy" : "direct");
     return TRUE;
 }
 
