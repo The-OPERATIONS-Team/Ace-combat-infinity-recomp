@@ -193,7 +193,8 @@ static ADDRINFOEXW* resolve_host(const RpcnConfig* cfg, ULONGLONG end)
         !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cfg->port, -1, port, ARRAYSIZE(port)))
         return NULL;
     ADDRINFOEXW hints = {0}, *addresses = NULL;
-    hints.ai_family = AF_UNSPEC;
+    /* RPCN P2P/SIGN registration and Matching2 endpoints require IPv4. */
+    hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
     OVERLAPPED overlapped = {.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL)};
@@ -613,18 +614,21 @@ static int receive_notification(RpcnConnection* conn, const uint8_t* header, ULO
 
 static int read_idle_notification(RpcnConnection* conn)
 {
-    fd_set readable;
-    FD_ZERO(&readable);
-    FD_SET(conn->socket, &readable);
-    struct timeval timeout = {0};
-    if (conn->plain_pos == conn->plain_size && !conn->cipher_size) {
-        int ready = select(0, &readable, NULL, NULL, &timeout);
-        if (ready <= 0) return ready == 0;
+    for (int i = 0; i < 16; i++) {
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(conn->socket, &readable);
+        struct timeval timeout = {0};
+        if (conn->plain_pos == conn->plain_size && !conn->cipher_size) {
+            int ready = select(0, &readable, NULL, NULL, &timeout);
+            if (ready <= 0) return ready == 0;
+        }
+        uint8_t header[RPCN_HEADER];
+        ULONGLONG deadline = io_deadline(conn);
+        if (!read_header(conn, header, deadline) || header[0] != RPCN_NOTIFICATION ||
+            !receive_notification(conn, header, deadline)) return 0;
     }
-    uint8_t header[RPCN_HEADER];
-    ULONGLONG deadline = io_deadline(conn);
-    return read_header(conn, header, deadline) && header[0] == RPCN_NOTIFICATION &&
-           receive_notification(conn, header, deadline);
+    return 1;
 }
 
 static int request(RpcnConnection* conn, unsigned command, const void* body, size_t size,

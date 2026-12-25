@@ -1030,10 +1030,12 @@ static int room_notification(MatchingEvent* event)
         }
         if (type == 2) { context.room = 0; p2p_reset(); }
         if (!context.room_callback) { clear_request(req); continue; }
+        uint32_t key = next_key++;
+        if (!next_key) next_key = 1;
         req->used = req->delivered = 1;
         req->event = (MatchingEvent){.callback = context.room_callback,
             .argument = context.room_argument, .context = context.id,
-            .room = room, .event = events[type], .key = next_key++, .size = data->size};
+            .room = room, .event = events[type], .key = key, .size = data->size};
         *event = req->event;
         return 1;
     }

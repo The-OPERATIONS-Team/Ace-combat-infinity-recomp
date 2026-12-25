@@ -3991,6 +3991,31 @@ static void sysutil_call_guest(uint32_t opd, uint64_t a, uint64_t b, uint64_t c3
     sysutil_call_guest5(opd,a,b,c3,0,0);
 }
 
+static int rtc_valid_date(int year, int month, int day){
+    static const int lengths[]={31,28,31,30,31,30,31,31,30,31,30,31};
+    if(year<1 || year>9999 || month<1 || month>12 || day<1) return 0;
+    int leap=year%4==0 && (year%100!=0 || year%400==0);
+    return day<=lengths[month-1]+(month==2 && leap);
+}
+
+#define RTC_END_US 315537897600000000ll
+static int rtc_zone_shift(uint64_t us, int to_local, int64_t* shift){
+    const uint64_t epoch=50491123200000000ull;
+    if(us<epoch || us>=RTC_END_US) return 0;
+    ULARGE_INTEGER t;
+    t.QuadPart=(us-epoch)*10;
+    FILETIME ft={t.LowPart,t.HighPart};
+    SYSTEMTIME in,out;
+    if(!FileTimeToSystemTime(&ft,&in)) return 0;
+    if(to_local ? !SystemTimeToTzSpecificLocalTime(NULL,&in,&out)
+                : !TzSpecificLocalTimeToSystemTime(NULL,&in,&out)) return 0;
+    if(!SystemTimeToFileTime(&out,&ft)) return 0;
+    ULARGE_INTEGER result;
+    result.LowPart=ft.dwLowDateTime; result.HighPart=ft.dwHighDateTime;
+    *shift=((int64_t)result.QuadPart-(int64_t)t.QuadPart)/600000000ll;
+    return 1;
+}
+
 static int misc_hle(const char* name, PPUContext* ctx){
     if (IS("cellAudioInit")||IS("cellAudioQuit")){ R(3)=0; return 1; }
     if (IS("cellAudioPortOpen")){
@@ -4349,7 +4374,8 @@ static int misc_hle(const char* name, PPUContext* ctx){
     if (IS("cellRtcGetCurrentClock")||IS("cellRtcGetCurrentClockLocalTime")){
         uint32_t dt=(uint32_t)R(3);
         if(dt){
-            SYSTEMTIME st; GetSystemTime(&st);
+            SYSTEMTIME st;
+            if(IS("cellRtcGetCurrentClockLocalTime")) GetLocalTime(&st); else GetSystemTime(&st);
             PPU_STH(g_base,dt+0,st.wYear); PPU_STH(g_base,dt+2,st.wMonth); PPU_STH(g_base,dt+4,st.wDay);
             PPU_STH(g_base,dt+6,st.wHour); PPU_STH(g_base,dt+8,st.wMinute); PPU_STH(g_base,dt+10,st.wSecond);
             PPU_STW(g_base,dt+12,(uint32_t)st.wMilliseconds*1000u);
@@ -4357,7 +4383,11 @@ static int misc_hle(const char* name, PPUContext* ctx){
         R(3)=0; return 1; }
     if (IS("cellRtcConvertUtcToLocalTime")||IS("cellRtcConvertLocalTimeToUtc")){
         uint32_t in=(uint32_t)R(3), out=(uint32_t)R(4);
-        if(in&&out) PPU_STD(g_base,out,PPU_LD(g_base,in));
+        if(!in||!out||(uint64_t)in+8>g_size||(uint64_t)out+8>g_size){ R(3)=0x80510602u; return 1; }
+        uint64_t us=PPU_LD(g_base,in);
+        int64_t shift;
+        if(!rtc_zone_shift(us,IS("cellRtcConvertUtcToLocalTime"),&shift)){ R(3)=0x80510601u; return 1; }
+        PPU_STD(g_base,out,us+shift*60000000ll);
         R(3)=0; return 1;
     }
     if (IS("cellRtcGetTick")){
@@ -4395,6 +4425,139 @@ static int misc_hle(const char* name, PPUContext* ctx){
             PPU_STH(g_base,dt+10,(uint16_t)(rem/1000000ull%60));
             PPU_STW(g_base,dt+12,(uint32_t)(rem%1000000ull));
         }
+        R(3)=0; return 1;
+    }
+
+    if (IS("cellRtcGetDayOfWeek")){
+        int64_t y=(int32_t)R(3), m=(int32_t)R(4), d=(int32_t)R(5);
+        if(!rtc_valid_date(y,m,d)){ R(3)=0x80510601u; return 1; }
+        y-= m<=2; int64_t era=(y>=0?y:y-399)/400; uint64_t yoe=(uint64_t)(y-era*400);
+        uint64_t doy=(153*(uint64_t)(m>2?m-3:m+9)+2)/5+(uint64_t)d-1;
+        uint64_t doe=yoe*365+yoe/4-yoe/100+doy;
+        int64_t days=era*146097+(int64_t)doe-306;
+        R(3)=(uint64_t)((days+1)%7); return 1;
+    }
+    if (IS("cellRtcTickAddSeconds")||IS("cellRtcTickAddMinutes")||IS("cellRtcTickAddHours")||
+        IS("cellRtcTickAddDays")||IS("cellRtcTickAddWeeks")){
+        uint32_t dst=(uint32_t)R(3), src=(uint32_t)R(4);
+        int64_t delta=(int64_t)R(5);
+        if(!dst||!src||(uint64_t)dst+8>g_size||(uint64_t)src+8>g_size){ R(3)=0x80510602u; return 1; }
+        int64_t scale=1000000ll;
+        if(IS("cellRtcTickAddMinutes")) scale*=60ll;
+        else if(IS("cellRtcTickAddHours")) scale*=3600ll;
+        else if(IS("cellRtcTickAddDays")) scale*=86400ll;
+        else if(IS("cellRtcTickAddWeeks")) scale*=604800ll;
+        uint64_t base_us=PPU_LD(g_base,src);
+        if(base_us>=RTC_END_US || delta < -(int64_t)base_us/scale ||
+           delta > (RTC_END_US-1-(int64_t)base_us)/scale){ R(3)=0x80510601u; return 1; }
+        int64_t res=(int64_t)base_us + delta * scale;
+        PPU_STD(g_base,dst,res<0?0ull:(uint64_t)res);
+        R(3)=0; return 1;
+    }
+    if (IS("cellRtcTickAddMonths")){
+        uint32_t dst=(uint32_t)R(3), src=(uint32_t)R(4);
+        int64_t add=(int64_t)(int32_t)R(5);
+        if(!dst||!src||(uint64_t)dst+8>g_size||(uint64_t)src+8>g_size){ R(3)=0x80510602u; return 1; }
+        uint64_t us=PPU_LD(g_base,src);
+        uint64_t days=us/86400000000ull, rem=us%86400000000ull;
+        int64_t z=(int64_t)days+306;
+        int64_t era=(z>=0?z:z-146096)/146097; uint64_t doe=(uint64_t)(z-era*146097);
+        uint64_t yoe=(doe-doe/1460+doe/36524-doe/146096)/365;
+        int64_t y=(int64_t)yoe+era*400;
+        uint64_t doy=doe-(365*yoe+yoe/4-yoe/100);
+        uint64_t mp=(5*doy+2)/153; int64_t d=(int64_t)(doy-(153*mp+2)/5+1), m=(int64_t)(mp<10?mp+3:mp-9);
+        if(m<=2) y++;
+        int64_t total_m=(y-1)*12+(m-1)+add;
+        if(us>=RTC_END_US||total_m<0||total_m>=9999*12){ R(3)=0x80510601u; return 1; }
+        y=total_m/12+1; m=total_m%12+1;
+        static const int mdays[12]={31,28,31,30,31,30,31,31,30,31,30,31};
+        int maxd=mdays[m-1]+(m==2&&((y%4==0&&y%100!=0)||y%400==0)?1:0);
+        if(d>maxd) d=maxd;
+        int64_t y2=y-(m<=2); int64_t era2=(y2>=0?y2:y2-399)/400; uint64_t yoe2=(uint64_t)(y2-era2*400);
+        uint64_t doy2=(153*(uint64_t)(m>2?m-3:m+9)+2)/5+(uint64_t)d-1;
+        uint64_t doe2=yoe2*365+yoe2/4-yoe2/100+doy2;
+        int64_t days2=era2*146097+(int64_t)doe2-306;
+        PPU_STD(g_base,dst,(uint64_t)days2*86400000000ull+rem);
+        R(3)=0; return 1;
+    }
+    if (IS("cellRtcParseDateTime")){
+        uint32_t tk=(uint32_t)R(3), str=(uint32_t)R(4);
+        if(!tk||!str||(uint64_t)tk+8>g_size||str>=g_size){ R(3)=0x80510602u; return 1; }
+        size_t maxn=(size_t)(g_size-str); if(maxn>128) maxn=128;
+        const char* s=(const char*)(g_base+str);
+        if(!memchr(s,0,maxn)){ R(3)=0x80510601u; return 1; }
+        int yr=0, mo=0, da=0, hh=0, mm=0, ss=0, n=0;
+        if(sscanf(s,"%4d-%2d-%2d%*1[Tt ]%2d:%2d:%2d%n",&yr,&mo,&da,&hh,&mm,&ss,&n)<6 &&
+           sscanf(s,"%4d/%2d/%2d%*1[Tt ]%2d:%2d:%2d%n",&yr,&mo,&da,&hh,&mm,&ss,&n)<6){
+            R(3)=0x80510601u; return 1;
+        }
+        if(!rtc_valid_date(yr,mo,da)||hh<0||hh>23||mm<0||mm>59||ss<0||ss>60){
+            R(3)=0x80510601u; return 1;
+        }
+        const char* p=s+n;
+        uint64_t frac_us=0;
+        if(*p=='.'){
+            p++;
+            uint64_t place=100000ull;
+            while(*p>='0'&&*p<='9'){
+                if(place){ frac_us+=(uint64_t)(*p-'0')*place; place/=10; }
+                p++;
+            }
+        }
+        int64_t tz_min=0;
+        if(*p=='+'||*p=='-'){
+            int sign=(*p=='-')?-1:1; p++;
+            size_t len=strlen(p);
+            if(!((len==5 && p[2]==':') || len==4) ||
+               strspn(p,"0123456789")<2 || strspn(p+len-2,"0123456789")!=2){
+                R(3)=0x80510601u; return 1;
+            }
+            int tzh=10*(p[0]-'0')+p[1]-'0', tzm=10*(p[len-2]-'0')+p[len-1]-'0';
+            if(tzh>23 || tzm>59){ R(3)=0x80510601u; return 1; }
+            tz_min=sign*(tzh*60+tzm);
+        } else if(*p && strcmp(p,"Z") && strcmp(p,"z")){ R(3)=0x80510601u; return 1; }
+        int64_t y=yr-(mo<=2); int64_t era=(y>=0?y:y-399)/400; uint64_t yoe=(uint64_t)(y-era*400);
+        uint64_t doy=(153*(uint64_t)(mo>2?mo-3:mo+9)+2)/5+(uint64_t)da-1;
+        uint64_t doe=yoe*365+yoe/4-yoe/100+doy;
+        int64_t days=era*146097+(int64_t)doe-306;
+        int64_t us=days*86400000000ll + (int64_t)hh*3600000000ll + (int64_t)mm*60000000ll
+                   + (int64_t)ss*1000000ll + (int64_t)frac_us - tz_min*60000000ll;
+        if(us<0 || us>=RTC_END_US){ R(3)=0x80510601u; return 1; }
+        PPU_STD(g_base,tk,(uint64_t)us);
+        R(3)=0; return 1;
+    }
+    if (IS("cellRtcFormatRfc3339")||IS("cellRtcFormatRfc3339LocalTime")){
+        uint32_t out=(uint32_t)R(3), tk=(uint32_t)R(4);
+        int tz_min=IS("cellRtcFormatRfc3339")?(int32_t)R(5):0;
+        if(!out||!tk||(uint64_t)out+32>g_size||(uint64_t)tk+8>g_size){ R(3)=0x80510602u; return 1; }
+        uint64_t tick=PPU_LD(g_base,tk);
+        int64_t shift=tz_min;
+        if(tick>=RTC_END_US || shift < -1439 || shift > 1439 ||
+           (IS("cellRtcFormatRfc3339LocalTime") && !rtc_zone_shift(tick,1,&shift))){
+            R(3)=0x80510601u; return 1;
+        }
+        tz_min=(int)shift;
+        int64_t us=(int64_t)tick+shift*60000000ll;
+        if(us<0 || us>=RTC_END_US){ R(3)=0x80510601u; return 1; }
+        uint64_t days=(uint64_t)us/86400000000ull, rem=(uint64_t)us%86400000000ull;
+        int64_t z=(int64_t)days+306;
+        int64_t era=(z>=0?z:z-146096)/146097; uint64_t doe=(uint64_t)(z-era*146097);
+        uint64_t yoe=(doe-doe/1460+doe/36524-doe/146096)/365;
+        int64_t y=(int64_t)yoe+era*400;
+        uint64_t doy=doe-(365*yoe+yoe/4-yoe/100);
+        uint64_t mp=(5*doy+2)/153, d=doy-(153*mp+2)/5+1, m=mp<10?mp+3:mp-9;
+        if(m<=2) y++;
+        unsigned hh=(unsigned)(rem/3600000000ull), mm=(unsigned)(rem/60000000ull%60);
+        unsigned ss=(unsigned)(rem/1000000ull%60), cs=(unsigned)((rem%1000000ull)/10000ull);
+        char buf[40];
+        if(tz_min==0)
+            snprintf(buf,sizeof buf,"%04lld-%02llu-%02lluT%02u:%02u:%02u.%02uZ",(long long)y,(unsigned long long)m,(unsigned long long)d,hh,mm,ss,cs);
+        else {
+            int az=tz_min<0?-tz_min:tz_min;
+            snprintf(buf,sizeof buf,"%04lld-%02llu-%02lluT%02u:%02u:%02u.%02u%c%02d:%02d",
+                     (long long)y,(unsigned long long)m,(unsigned long long)d,hh,mm,ss,cs,tz_min<0?'-':'+',az/60,az%60);
+        }
+        memcpy(g_base+out,buf,strlen(buf)+1);
         R(3)=0; return 1;
     }
 
@@ -4658,6 +4821,35 @@ static int misc_hle(const char* name, PPUContext* ctx){
         else R(3) = _strnicmp((char*)g_base+a,(char*)g_base+b,17) ? 0x8002ab0fu : 0;
         return 1;
     }
+    /* Simulated bandwidth for the guest. No external throughput probe. */
+    { static volatile LONG bw_status;
+      if (IS("sceNpUtilBandwidthTestInitStart")) {
+          InterlockedExchange(&bw_status, 2);
+          R(3) = 0; return 1;
+      }
+      if (IS("sceNpUtilBandwidthTestGetStatus")) {
+          R(3) = (uint64_t)(uint32_t)InterlockedCompareExchange(&bw_status, 0, 0);
+          return 1;
+      }
+      if (IS("sceNpUtilBandwidthTestShutdown")) {
+          uint32_t out = (uint32_t)R(3);
+          if (out && (uint64_t)out + 24 <= g_size) {
+              double bps = 100000000.0;
+              uint64_t bits; memcpy(&bits, &bps, 8);
+              PPU_STD(g_base, out + 0, bits);
+              PPU_STD(g_base, out + 8, bits);
+              PPU_STW(g_base, out + 16, 0);
+              PPU_STW(g_base, out + 20, 0);
+          }
+          InterlockedExchange(&bw_status, 0);
+          R(3) = 0; return 1;
+      }
+      if (IS("sceNpUtilBandwidthTestAbort")) {
+          InterlockedExchange(&bw_status, 0);
+          R(3) = 0; return 1;
+      }
+    }
+
     if (signaling_hle(name,ctx,g_base,g_size)) return 1;
     if (game_matching_hle(name,ctx,g_base,g_size)) return 1;
     if (IS("sceNpMatching2CreateContext")){

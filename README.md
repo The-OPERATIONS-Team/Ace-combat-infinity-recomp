@@ -181,7 +181,7 @@ The client derives the RPCN login value in memory using the same algorithm as RP
 
 ### ACI game server
 
-Configure RPCN as above and run ACI-CN-Game-Server. Put its HTTP origin in `[GameServer] Url` and point `[Game] TssDir` at the folder containing your RPCS3 `NPWR04428_00-*.tss` files. The default TSS folder is `game\tss` next to the executable. For example, a game server started with `--bind-ip 127.0.0.1 --http-port 43180 --no-https` uses this configuration.
+Configure RPCN as above and run ACI-CN-Game-Server. Put its HTTP or HTTPS base URL (optionally including a path prefix) in `[GameServer] Url` and point `[Game] TssDir` at the folder containing your RPCS3 `NPWR04428_00-*.tss` files. The default TSS folder is `game\tss` next to the executable. For example, a game server started with `--bind-ip 127.0.0.1 --http-port 43180 --no-https` uses this configuration.
 
 ```ini
 [Game]
@@ -191,7 +191,7 @@ TssDir = D:\RPCS3\portable\tss
 Url = http://127.0.0.1:43180
 ```
 
-The client sends the game's HTTP requests to this origin, including the RPCN-issued ticket in `/Wind/authorize`. For an HTTPS origin the certificate must be trusted by Windows. Leave both `[RPCN] Host` and `[GameServer] Url` blank to play offline.
+The client sends the game's HTTP requests to this base URL, including the RPCN-issued ticket in `/Wind/authorize`. For an HTTPS origin the certificate must be trusted by Windows. Leave both `[RPCN] Host` and `[GameServer] Url` blank to play offline.
 
 The runtime automatically completes the agreement step whenever the game requests it during sign-in.
 
