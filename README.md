@@ -125,7 +125,15 @@ A few settings in `config.ini`:
 | `[Video] AnisotropicFiltering` | `1` (off) to `16`. Higher values keep the ground sharp when seen from a low angle |
 | `[Video] ShowFps` | `1` displays the frame rate in the upper right corner |
 | `[VR] Enabled` | `1` plays on a VR headset. See [VR](#vr) |
+| `[Optimizations] SPU_LL_ADDRESS_WAIT` | Defaults to 1. Set to 0 for the original SPU event and timer waits. |
+| `[Optimizations] SPU_EVENT_LOG` | Defaults to 0. Set to 1 to log sampled SPU events. |
+| `[Optimizations] SPU_THREAD_PRIORITY` | Defaults to `-1` (below normal). Set to `0` for normal priority. |
+| `[Optimizations] SPU_MLAA` | Blank follows `RSX_WB` (off unless writeback is enabled). Set to `1` to force SPU MLAA on or `0` to force it off. |
+| `[RenderingFixes] RSX_TXLHALF` | Defaults to 1. Set to 0 to disable terrain correction. |
+| `[RenderingFixes] RSX_PSIZEMAX` | Leave blank for the device limit or specify a point size cap in pixels. |
 | `[Advanced] PROF` | Set to `1` to enable the profiler. F7 starts and stops a recording in `out/` |
+
+The optimization and rendering settings above also accept legacy entries in `[Advanced]`, including `SPU_PRIO` for worker priority. A key in its new section takes precedence, including a blank value that restores the default.
 
 Put other runtime and replay diagnostic settings under `[Advanced]`. Use their previous names without the `PS3_` prefix, for example `RSXTRACE = 1`. For switches enabled by the presence of a value, leave the value blank to disable them. Put comments on separate lines.
 

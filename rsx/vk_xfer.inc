@@ -51,6 +51,7 @@ static VkImageLayout surf_layout_enum(Surf* s){
 }
 
 static void surf_to_dst(Surf* ds){
+    ds->write_id=++g_surface_write_id;
     rp_end(); cmd_begin();
     VkImageMemoryBarrier b={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT,

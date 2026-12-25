@@ -129,6 +129,9 @@ typedef struct {
     int inited;
     int layout;
     uint64_t last_frame;
+    uint64_t write_id;
+    uint64_t full_clear_id, additive_id;
+    uint32_t color_pitch;
     int zfloat;
     int hnext;
     uint64_t cver, zver;
@@ -138,6 +141,7 @@ typedef struct {
 } Surf;
 #define NSURF 96
 static Surf g_surf[NSURF];
+static uint64_t g_surface_write_id;
 static uint64_t g_surf_ver, g_surf_gen=1;
 static uint64_t g_frame;
 static float g_render_scale=1.0f;
@@ -245,7 +249,31 @@ static uint32_t samp_hslot(uint64_t k){
 }
 
 #define NDSET 2048
-typedef struct { uint64_t key; VkDescriptorSet set; uint32_t gen; } DsetEnt;
+/* Buffer handles and the vertex sampler are fixed for the pool lifetime.
+   Dynamic offsets belong to the bind command, not the descriptor set. */
+typedef struct {
+    VkImageView views[16];
+    VkSampler samplers[16];
+    VkImageView vertex[4];
+    uint64_t fp_range;
+} DescriptorKey;
+_Static_assert(sizeof(DescriptorKey)==37*sizeof(uint64_t),
+               "DescriptorKey must contain exactly 37 packed words");
+
+static uint64_t descriptor_hash(const DescriptorKey* key){
+    uint64_t h=0xcbf29ce484222325ull;
+    const unsigned char* bytes=(const unsigned char*)key;
+    for(size_t i=0;i<sizeof *key;i+=8){
+        uint64_t word;
+        memcpy(&word,bytes+i,sizeof word);
+        h=(h^word)*0x100000001b3ull;
+    }
+    /* Fold high address bits into the bucket index of aligned handles. */
+    h^=h>>32;
+    h*=0xff51afd7ed558ccdull;
+    return h^(h>>33);
+}
+typedef struct { uint64_t key; VkDescriptorSet set; uint32_t gen; DescriptorKey bindings; } DsetEnt;
 static DsetEnt  g_dset[NDSET];
 static uint32_t g_dset_gen=1;
 static int      g_dset_live;
@@ -429,6 +457,8 @@ static VkImageViewType flat_view_type(void){
     return g_vr?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D;
 }
 
+#include "vk_pipeline_cache.inc"
+
 static int draw_up(void){
     if(g_up) return g_up>0;
     if(!rsxvk_init()){ g_up=-1; return 0; }
@@ -438,7 +468,7 @@ static int draw_up(void){
     init_render_scale(&pp.limits);
     g_vr=rsxvk_vr();
     g_point_size_limit=rsxvk_point_size_max();
-    const char* point_cap=config_advanced("PS3_RSX_PSIZEMAX");
+    const char* point_cap=config_tuning("RenderingFixes", "RSX_PSIZEMAX");
     if(point_cap){
         char* end;
         float cap=strtof(point_cap,&end);
@@ -653,6 +683,7 @@ static int draw_up(void){
         vkResetFences(g_dev,1,&g_fence);
       } }
 
+    pc_init(&pp);
     g_up=1;
     fprintf(stderr,"[RSXD] draw path up\n");
     return 1;
@@ -705,8 +736,19 @@ static void cmd_begin(void){
     g_cmd_open=1;
     if(qprobe_on()){ vkCmdResetQueryPool(g_cmd,g_qpool,0,NQUERY); g_nq=0; }
 }
+/* Cache only within one render pass. Auxiliary resolves bind their own
+   graphics state and always end their pass before returning. */
+static struct {
+    VkPipeline pipeline;
+    VkDescriptorSet set;
+    uint32_t vp_offset, fp_offset, eye_offset;
+    VkViewport viewport;
+    VkRect2D scissor;
+} g_bound;
+
 static void rp_end(void){
     if(g_in_rp){ vkCmdEndRenderPass(g_cmd); g_in_rp=0; }
+    memset(&g_bound,0,sizeof g_bound);
 }
 static uint64_t g_dpsubmit_ticks; static uint64_t g_dpsubmits;
 static uint64_t g_dpflip_wb, g_dpflip_present, g_dpflip_retire;
@@ -947,7 +989,10 @@ static Surf* surf_get(uint32_t ea, uint32_t w, uint32_t h){
 }
 
 static void rp_begin(Surf* s){
+    /* A draw or clear can change either attachment, even within a pass. */
+    s->write_id=++g_surface_write_id;
     if(g_in_rp&&g_cur==s) return;
+    memset(&g_bound,0,sizeof g_bound);
     rp_end();
     cmd_begin();
     if(!s->inited||s->layout!=0){
@@ -1021,6 +1066,10 @@ static Surf* current_rt(void){
     uint32_t zea=g_rsx.zeta.pitch?resolve(g_rsx.zeta.offset,zloc):0;
     if(zea&&(!(g_rsx.depth_test||g_rsx.depth_mask)||g_rsx.zeta.pitch<w*2u)) zea=0;
     Surf* rt=surf_get((zea&&!g_rsx.color_mask)?zea:ea,w,h);
+    if(rt && rt->ea==ea && g_rsx.color_target==1 && rt->color_pitch!=g_rsx.color[0].pitch){
+        rt->color_pitch=g_rsx.color[0].pitch;
+        rt->full_clear_id=rt->additive_id=0;
+    }
     if(rt&&zea){
         if(rt->zea!=zea){ static int wnz; if(wnz++<32)
             fprintf(stderr,"[RSXD] surface 0x%x %ux%u zeta=0x%x pitch=%u\n",
@@ -1261,8 +1310,8 @@ static int terrain_grid_axis(uint32_t dimension){
 static uint32_t vtex_half_texel_mask(void){
     static int enabled=-1;
     if(enabled<0){
-        const char* value=config_advanced("PS3_RSX_TXLHALF");
-        enabled=!value||atoi(value)!=0;
+        const char* value=config_tuning("RenderingFixes", "RSX_TXLHALF");
+        enabled=!value || strcmp(value,"0")!=0;
     }
     if(!enabled) return 0;
 
@@ -1279,72 +1328,6 @@ static uint32_t vtex_half_texel_mask(void){
             mask|=1u<<unit;
     }
     return mask;
-}
-
-static VkPipelineCache g_pcache;
-static volatile LONG g_pcache_new;
-static const char* const g_pcache_path="cache/pipelines.bin";
-#define PCACHE_SEED 0x31454e4950495045ull
-
-static DWORD WINAPI pipe_cache_saver(LPVOID arg){
-    (void)arg;
-    LONG saved=0;
-    for(;;){
-        Sleep(10000);
-        LONG now=g_pcache_new;
-        if(now==saved) continue;
-        size_t n=0;
-        if(vkGetPipelineCacheData(g_dev,g_pcache,&n,NULL)||!n) continue;
-        void* p=malloc(n);
-        if(!p) continue;
-        if(!vkGetPipelineCacheData(g_dev,g_pcache,&n,p)){
-            CreateDirectoryA("cache",NULL);
-            FILE* f=fopen("cache/pipelines.tmp","wb");
-            if(f){
-                uint64_t sum=hash_wide(p,n,PCACHE_SEED);
-                int ok=fwrite(&sum,1,8,f)==8&&fwrite(p,1,n,f)==n;
-                if(fclose(f)) ok=0;
-                if(ok&&MoveFileExA("cache/pipelines.tmp",g_pcache_path,
-                                   MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) saved=now;
-            }
-        }
-        free(p);
-    }
-}
-
-static VkPipelineCache pipe_cache(void){
-    static int up;
-    if(up) return g_pcache;
-    up=1;
-    void* p=0; long n=0;
-    FILE* f=fopen(g_pcache_path,"rb");
-    if(f){
-        uint64_t sum=0;
-        fseek(f,0,SEEK_END); n=ftell(f)-8; fseek(f,0,SEEK_SET);
-        p=n>32?malloc((size_t)n):0;
-        if(!p||fread(&sum,1,8,f)!=8||fread(p,1,(size_t)n,f)!=(size_t)n||
-           hash_wide(p,(size_t)n,PCACHE_SEED)!=sum) n=0;
-        fclose(f);
-    }
-    VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(g_phys,&pp);
-    if(n>32){
-        uint32_t head[4]; memcpy(head,p,16);
-        if(head[0]<32||head[1]!=VK_PIPELINE_CACHE_HEADER_VERSION_ONE||head[2]!=pp.vendorID||
-           head[3]!=pp.deviceID||memcmp((uint8_t*)p+16,pp.pipelineCacheUUID,VK_UUID_SIZE)) n=0;
-    }
-    VkPipelineCacheCreateInfo ci={.sType=VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
-        .initialDataSize=n>32?(size_t)n:0,.pInitialData=n>32?p:0};
-    if(vkCreatePipelineCache(g_dev,&ci,NULL,&g_pcache)){
-        ci.initialDataSize=0; ci.pInitialData=0;
-        if(vkCreatePipelineCache(g_dev,&ci,NULL,&g_pcache)) g_pcache=VK_NULL_HANDLE;
-    }
-    fprintf(stderr,"[RSXD] pipeline cache: %ld KB loaded\n",(n>32?n:0)>>10);
-    free(p);
-    if(g_pcache){
-        HANDLE t=CreateThread(NULL,0,pipe_cache_saver,NULL,0,NULL);
-        if(t){ SetThreadPriority(t,THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(t); }
-    }
-    return g_pcache;
 }
 
 static uint32_t vp_program_attributes(uint64_t hash, uint32_t start, uint32_t count){
@@ -1591,10 +1574,9 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
         VkShaderModule vm=make_module(vs_spv,nvs), fm=make_module(fs_spv,nfs);
         if(!vm||!fm) return VK_NULL_HANDLE;
         stg[0].module=vm; stg[1].module=fm;
-        VkResult r=vkCreateGraphicsPipelines(g_dev,pipe_cache(),1,&pci,NULL,&pipe);
+        VkResult r=pc_create(&pci,&pipe);
         vkDestroyShaderModule(g_dev,vm,NULL); vkDestroyShaderModule(g_dev,fm,NULL);
         if(r){ fprintf(stderr,"[RSXD] pipeline create -> %d\n",(int)r); return VK_NULL_HANDLE; }
-        InterlockedIncrement(&g_pcache_new);
         g_dppipenew++;
     }
     int slot;
@@ -1734,6 +1716,30 @@ static void tex_pages_mark(uint32_t ea, uint32_t bytes){
         g_tex_pages[p>>5]|=1u<<(p&31);
 }
 
+/* ACI reuses the scene address and row pitch for a smaller additive
+   distortion mask. Vulkan keeps these extents in separate images. A full
+   scene clear invalidates the old mask, even when no new effect is drawn.
+   Reset on first use so multiple effect draws can still accumulate. */
+static int mask_needs_reset(const Surf* mask){
+    if(mask->isf || mask->color_pitch<=mask->w*4u) return 0;
+    for(int sl=g_surfhead[surf_hkey(mask->ea)];sl;sl=g_surf[sl-1].hnext){
+        const Surf* scene=&g_surf[sl-1];
+        if(scene->ea==mask->ea && !scene->isf && scene->color_pitch==mask->color_pitch &&
+           scene->w>mask->w && scene->h>mask->h && scene->full_clear_id>mask->write_id)
+            return 1;
+    }
+    return 0;
+}
+
+static void clear_additive_mask(Surf* mask){
+    /* Alpha is a blur weight. Opaque black would enable full-screen blur. */
+    VkClearAttachment color={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,
+                             .clearValue.color.float32={0,0,0,0}};
+    VkClearRect rect={.rect={{0,0},{mask->gpu_w,mask->gpu_h}},.layerCount=mask->layers?mask->layers:1};
+    vkCmdClearAttachments(g_cmd,1,&color,1,&rect);
+    mask->cver=++g_surf_ver;
+}
+
 #define NNOSURF 1024
 static struct { uint32_t ea, wh; uint64_t gen; } g_nosurf[NNOSURF];
 
@@ -1768,6 +1774,10 @@ static Surf* rt_find(uint32_t ea, uint32_t w, uint32_t h){
     {
         Surf* sf=best;
         if(sf){
+            if(sf->additive_id && sf->additive_id==sf->write_id && mask_needs_reset(sf)){
+                rp_begin(sf);
+                clear_additive_mask(sf);
+            }
             if(sf->layout!=1){
                 rp_end(); cmd_begin();
                 VkImageMemoryBarrier b={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -1867,6 +1877,15 @@ static void tex_retire(void){
                     (unsigned long long)(tot>>20)); }
         tex_free(v);
     }
+}
+
+static int texture_debug_level(void){
+    static int level=-1;
+    if(level<0){
+        const char* value=config_advanced("PS3_RSX_TEXDBG");
+        level=value?atoi(value):0;
+    }
+    return level;
 }
 
 static VkFormat tex_native_fmt(uint32_t fmt, int type){
@@ -1988,7 +2007,9 @@ static Tex* tex_get(uint32_t unit){
         .image=x->img,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,nmip,0,faces}};
     vkCmdPipelineBarrier(g_cmd,stages_for(b.srcAccessMask,1),
             stages_for(b.dstAccessMask,0),0,0,0,0,0,1,&b);
-    int l0_taken=0;
+    static unsigned nt;
+    int log_texture=texture_debug_level() && nt<400;
+    uint64_t l0sum=0; int l0_taken=0;
     uint32_t got_lev=0;
     for(uint32_t face=0;face<faces;face++){
         uint32_t srcoff=face*face_stride;
@@ -2009,6 +2030,8 @@ static Tex* tex_get(uint32_t unit){
                     failed=1; break; }
                 if(!l0_taken){
                     l0_taken=1;
+                    if(log_texture && !native) for(uint32_t i2=0;i2<lw*lh;i2++){ uint32_t px=g_texscratch[i2];
+                        l0sum+=(px&0xff)+((px>>8)&0xff)+((px>>16)&0xff); }
                     static int tdump=-1; static long tdn;
                     if(tdump<0) tdump=config_advanced("PS3_RSX_TEXDUMP")?1:0;
                     if(tdump&&tdn<128){ tdn++;
@@ -2076,29 +2099,65 @@ static Tex* tex_get(uint32_t unit){
     x->use_drain=g_tex_drain; x->checked=g_tex_epoch;
     tex_pages_mark(ea,tex_total_bytes(fmt,w,h,depth,nmip,type==FP_TEX_CUBE,pitch));
     tex_link(x);
-    { static long nt; if(++nt<=400){
-        fprintf(stderr,"[RSXD] tex #%ld u%u fmt=0x%02x %ux%u mips=%u/%u pitch=%u "
-                "%s%s%s%s remap=0x%x ea=0x%x\n",
-                nt,unit,fmt,w,h,x->nmip,(fmtw>>16)&0xff,pitch,
+    if(log_texture){
+        uint32_t avg=native?0:(uint32_t)(l0sum/((uint64_t)w*h*3));
+        fprintf(stderr,"[RSXD] tex #%u u%u fmt=0x%02x %ux%u mips=%u/%u pitch=%u "
+                "%s%s%s%s remap=0x%x ea=0x%x avg=%u\n",
+                ++nt,unit,fmt,w,h,x->nmip,(fmtw>>16)&0xff,pitch,
                 GCM_TEX_LN(fmt)?"LN":"SZ",
                 type==FP_TEX_CUBE?" CUBE(6 faces)":"",
-                type==FP_TEX_3D?" 3D":"",native?" BC":"",t->control1,ea);
+                type==FP_TEX_3D?" 3D":"",native?" BC":"",t->control1,ea,avg);
         if(type==FP_TEX_CUBE)
             fprintf(stderr,"[RSXD]   cube face stride %u bytes (+X,-X,+Y,-Y,"
                     "+Z,-Z)\n",cube_face_stride(fmt,w,h,nmip,pitch));
         if(type==FP_TEX_3D)
-            fprintf(stderr,"[RSXD]   3D depth %u\n",depth); } }
+            fprintf(stderr,"[RSXD]   3D depth %u\n",depth);
+        if(!native && avg<=2){ const uint8_t* rp=g_base+ea;
+            fprintf(stderr,"[RSXD]   src:");
+            for(int k2=0;k2<32;k2++) fprintf(stderr,"%s%02x",(k2&3)?"":" ",rp[k2]);
+            fprintf(stderr,"\n"); }
+    }
     return x;
 }
 
 typedef struct {
     uint32_t ea, fmt, rect, pitch;
     uint64_t content_hash, checked;
+    uint8_t* snapshot;
+    size_t snapshot_size;
     VkImage img; VkDeviceMemory mem; VkImageView view;
     uint64_t last_frame, use_frame; int ready; uint32_t w,h;
 } VTex;
 #define NVTEX 64
 static VTex g_vtex[NVTEX];
+
+/* Particle draws repeatedly bind multi-MiB float textures. Compare the raw
+   bytes on every bind, including within a frame, without a serial FNV pass.
+   Keep a shared budget across cache slots and hash padded or oversized data. */
+#define VTEX_SNAPSHOT_BUDGET (16u * 1024u * 1024u)
+static size_t g_vtex_snapshot_bytes;
+
+static void vtex_resize_snapshot(VTex* x, size_t size){
+    if(x->snapshot_size==size) return;
+    g_vtex_snapshot_bytes-=x->snapshot_size;
+    free(x->snapshot);
+    x->snapshot=NULL;
+    x->snapshot_size=0;
+    if(size && size<=VTEX_SNAPSHOT_BUDGET-g_vtex_snapshot_bytes){
+        x->snapshot=malloc(size);
+        if(x->snapshot){
+            x->snapshot_size=size;
+            g_vtex_snapshot_bytes+=size;
+        }
+    }
+}
+
+static uint64_t vtex_hash(const uint8_t* pixels, uint32_t pitch, uint32_t row_bytes, uint32_t h){
+    uint64_t hash=0xcbf29ce484222325ull;
+    for(uint32_t y=0;y<h;y++)
+        hash=hash_wide(pixels+(size_t)y*pitch,row_bytes,hash);
+    return hash;
+}
 
 static VkImageView vtex_get(uint32_t unit){
     { static int vw=-1; if(vw<0) vw=config_advanced("PS3_RSX_VTEXWHITE")?1:0;
@@ -2143,17 +2202,14 @@ static VkImageView vtex_get(uint32_t unit){
         }
     }
 
-    /* The terrain streamer can update a few heights at the same guest address.
-       Hash every texel so these writes invalidate the cached image. */
-    uint64_t content_hash=0xcbf29ce484222325ull;
-    for(uint32_t y=0;y<h;y++)
-        content_hash=hash_wide(pixels+(size_t)y*pitch,row_bytes,content_hash);
+    const size_t packed_size=pitch==row_bytes?(size_t)row_bytes*h:0;
     VTex* x=0;
     for(int i=0;i<NVTEX;i++){
         VTex* c2=&g_vtex[i];
         if(c2->ready&&c2->ea==ea&&c2->fmt==fmtw&&c2->rect==t->image_rect&&
            c2->pitch==pitch){
-            if(c2->content_hash==content_hash){
+            if(c2->snapshot ? memcmp(c2->snapshot,pixels,packed_size)==0
+                            : c2->content_hash==vtex_hash(pixels,pitch,row_bytes,h)){
                 c2->last_frame=c2->use_frame=g_frame;
                 c2->checked=g_tex_epoch;
                 return c2->view;
@@ -2174,6 +2230,7 @@ static VkImageView vtex_get(uint32_t unit){
             return 0; }
         if(x->img&&(x->w!=w||x->h!=h)){
             cmd_submit();
+            vtex_resize_snapshot(x,0);
             vkDestroyImageView(g_dev,x->view,NULL); vkDestroyImage(g_dev,x->img,NULL);
             vkFreeMemory(g_dev,x->mem,NULL); memset(x,0,sizeof *x);
         }
@@ -2194,6 +2251,13 @@ static VkImageView vtex_get(uint32_t unit){
     }
     tstage_settle();
     float* dst=(float*)(g_tptr+g_toff); g_tstaged=1;
+    vtex_resize_snapshot(x,packed_size);
+    if(x->snapshot){
+        memcpy(x->snapshot,pixels,packed_size);
+        pixels=x->snapshot; /* Convert exactly the bytes used for future comparisons. */
+    } else {
+        x->content_hash=vtex_hash(pixels,pitch,row_bytes,h);
+    }
     const __m128i swap=_mm_set_epi8(12,13,14,15,8,9,10,11,4,5,6,7,0,1,2,3);
     for(uint32_t y=0;y<h;y++) for(uint32_t x2=0;x2<w;x2++){
         const uint8_t* pxl=pixels+(size_t)y*pitch+x2*bpp;
@@ -2229,12 +2293,30 @@ static VkImageView vtex_get(uint32_t unit){
             stages_for(b.dstAccessMask,0),0,0,0,0,0,1,&b);
     g_toff+=need;
     x->ea=ea; x->fmt=fmtw; x->rect=t->image_rect; x->pitch=pitch;
-    x->content_hash=content_hash; x->checked=g_tex_epoch;
+    x->checked=g_tex_epoch;
     tex_pages_mark(ea,(h-1)*pitch+row_bytes);
     x->ready=1; x->last_frame=x->use_frame=g_frame;
-    { static long nv2; if(++nv2<=64)
-        fprintf(stderr,"[RSXD] vtex #%ld u%u fmt=0x%02x %ux%u pitch=%u ea=0x%x\n",
-                nv2,unit,fmt,w,h,pitch,ea); }
+    /* Mapped upload memory can be write-combined. Inspect the CPU source
+       instead of reading the staging buffer back after every upload. */
+    static unsigned nv2;
+    if(texture_debug_level() && nv2<64){
+        float lo2=0,hi2=0;
+        double sum=0;
+        for(uint32_t y=0;y<h;y++) for(uint32_t col=0;col<w;col++){
+            uint32_t bits;
+            memcpy(&bits,pixels+(size_t)y*pitch+col*bpp,4);
+            bits=__builtin_bswap32(bits);
+            float v;
+            memcpy(&v,&bits,4);
+            if((!y&&!col)||v<lo2) lo2=v;
+            if((!y&&!col)||v>hi2) hi2=v;
+            sum+=v;
+        }
+        fprintf(stderr,"[RSXD] vtex x[]: min=%g max=%g avg=%g\n",
+                lo2,hi2,sum/(double)(w*h));
+        fprintf(stderr,"[RSXD] vtex #%u u%u fmt=0x%02x %ux%u pitch=%u ea=0x%x\n",
+                ++nv2,unit,fmt,w,h,pitch,ea);
+    }
     return x->view;
 }
 
@@ -2597,17 +2679,18 @@ void rsxd_end(void){
     VkPipeline pipe=pipe_get(prim,0,rt,&plan,&used,&texu,&vtexu,&nfpc);
     if(!pipe) return;
     DP_T0(t_tex);
-    VkImageView vtview[4];
+    DescriptorKey bindings;
+    VkImageView* vtview=bindings.vertex;
     for(int u=0;u<4;u++) vtview[u]=g_white_vertex_view;
     for(uint32_t u=0;u<4;u++) if(vtexu&(1u<<u)){
         VkImageView v=vtex_get(u);
         if(v) vtview[u]=v;
     }
-    VkImageView tview[16]; VkSampler tsamp[16];
+    VkImageView* tview=bindings.views;
+    VkSampler* tsamp=bindings.samplers;
     for(int u=0;u<16;u++){ tview[u]=white_view_for(tex_target((uint32_t)u));
                            tsamp[u]=g_sampler; }
-    static int tdbg=-1;
-    if(tdbg<0) { const char* e=config_advanced("PS3_RSX_TEXDBG"); tdbg=e?atoi(e):0; }
+    int tdbg=texture_debug_level();
     char tkind[17]; for(int i2=0;i2<17;i2++) tkind[i2]=0;
     static uint32_t whiteu=0xffffffffu;
     if(whiteu==0xffffffffu){ const char* e=config_advanced("PS3_RSX_WHITEU");
@@ -2861,18 +2944,19 @@ void rsxd_end(void){
     VkDescriptorSet dset;
     int dset_hit=0, dset_slot=-1;
     {
-        uint64_t dk=0xcbf29ce484222325ull;
-        dk=hash_wide(tview,sizeof tview,dk^fpcsz);
-        dk=hash_wide(tsamp,sizeof tsamp,dk);
-        dk=hash_wide(vtview,sizeof vtview,dk);
+        bindings.fp_range=fpcsz;
+        uint64_t dk=descriptor_hash(&bindings);
         uint32_t b=(uint32_t)dk&(NDSET-1);
         for(uint32_t p=0;p<NDSET;p++){
             uint32_t i2=(b+p)&(NDSET-1);
             DsetEnt* e=&g_dset[i2];
             if(e->gen!=g_dset_gen){ dset_slot=(int)i2; break; }
-            if(e->key==dk){ dset=e->set; dset_hit=1; g_dpdsethit++; break; }
+            if(e->key==dk && !memcmp(&e->bindings,&bindings,sizeof bindings)){
+                dset=e->set; dset_hit=1; g_dpdsethit++; break;
+            }
         }
         if(!dset_hit&&dset_slot>=0){
+            g_dset[dset_slot].bindings=bindings;
             g_dset[dset_slot].key=dk;
             g_dset[dset_slot].gen=g_dset_gen;
         }
@@ -2926,14 +3010,28 @@ void rsxd_end(void){
     DP_T1(DP_DESC,t_desc);
 
     DP_T0(t_rec);
+    int additive=g_rsx.color_target==1 && g_rsx.blend_enable && g_rsx.blend_eq==0x80068006 &&
+                 g_rsx.blend_sfactor==0x10001 && g_rsx.blend_dfactor==0x10001 &&
+                 g_rsx.color_mask==0x1010101 && rt->color_pitch>rt->w*4u;
+    int reset_mask=additive && mask_needs_reset(rt);
     rp_begin(rt);
+    if(reset_mask) clear_additive_mask(rt);
+    if(additive) rt->additive_id=rt->write_id;
     rt->cver=++g_surf_ver;
     if(g_rsx.depth_mask) rt->zver=rt->cver;
-    vkCmdBindPipeline(g_cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipe);
+    int first_draw=!g_bound.pipeline;
+    if(g_bound.pipeline!=pipe){
+        vkCmdBindPipeline(g_cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipe);
+        g_bound.pipeline=pipe;
+    }
     if(g_rsx.poly_offs_fill) vkCmdSetDepthBias(g_cmd,g_rsx.poly_offs_bias*zbias_scale(),0.0f,g_rsx.poly_offs_scale);
-    { uint32_t dynoff[3]={uoff,fpcoff,eyeoff};
+    if(g_bound.set!=dset || g_bound.vp_offset!=uoff || g_bound.fp_offset!=fpcoff ||
+       (g_vr && g_bound.eye_offset!=eyeoff)){
+      uint32_t dynoff[3]={uoff,fpcoff,eyeoff};
       vkCmdBindDescriptorSets(g_cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_playout,
-                              0,1,&dset,g_vr?3:2,dynoff); }
+                              0,1,&dset,g_vr?3:2,dynoff);
+      g_bound.set=dset; g_bound.vp_offset=uoff; g_bound.fp_offset=fpcoff; g_bound.eye_offset=eyeoff;
+    }
     { float sx=g_rsx.vp_scale[0],sy=g_rsx.vp_scale[1],sz=g_rsx.vp_scale[2];
       float ox=g_rsx.vp_offset[0],oy=g_rsx.vp_offset[1],oz=g_rsx.vp_offset[2];
       VkViewport vp={.x=ox-sx,.y=oy-sy,.width=sx*2,.height=sy*2,
@@ -2975,14 +3073,20 @@ void rsxd_end(void){
                   (g_rsx.scissor_h>>16)&0xffff,(g_rsx.scissor_v>>16)&0xffff,
                   g_rsx.scissor_h&0xffff,g_rsx.scissor_v&0xffff,
                   g_rsx.cull_enable,g_rsx.cull_face,g_rsx.front_face); }
-      vkCmdSetViewport(g_cmd,0,1,&vp); }
+      if(first_draw || memcmp(&g_bound.viewport,&vp,sizeof vp)){
+          vkCmdSetViewport(g_cmd,0,1,&vp);
+          g_bound.viewport=vp;
+      } }
     { VkRect2D sc=scissor_rect(rt);
       if(plan.kind==VR_PLANE&&sc.extent.width&&sc.extent.height)
           sc=(VkRect2D){{0,0},{rt->gpu_w,rt->gpu_h}};
       if(plan.keeps_light) sc.extent.width=sc.extent.height=0;
       if(fps_zero){ sc.offset.x=0; sc.offset.y=0;
                     sc.extent.width=1; sc.extent.height=1; }
-      vkCmdSetScissor(g_cmd,0,1,&sc); }
+      if(first_draw || memcmp(&g_bound.scissor,&sc,sizeof sc)){
+          vkCmdSetScissor(g_cmd,0,1,&sc);
+          g_bound.scissor=sc;
+      } }
     { VkBuffer vbufs[16]; VkDeviceSize voffs[16]; uint32_t nb=0;
       for(uint32_t a=0;a<16;a++) if(used&(1u<<a)){
           vbufs[nb]=g_vbuf; voffs[nb]=vbase_off[a]; nb++; }
@@ -3235,6 +3339,11 @@ static void rsxd_clear_inner(uint32_t mask){
     if(dbgclr2<0) dbgclr2=config_advanced("PS3_RSXDBGCLR")?1:0;
     if(dbgclr2) g_rsx.clear_color=0xffff00ff;
     if(mask&0xf0){
+        if((mask&0xf0)==0xf0 && g_rsx.color_target==1 && !rt->isf &&
+           !cr.rect.offset.x && !cr.rect.offset.y &&
+           cr.rect.extent.width==rt->gpu_w && cr.rect.extent.height==rt->gpu_h &&
+           rt->ea==resolve(g_rsx.color[0].offset,dma_loc(g_rsx.ctx_dma_color[0])))
+            rt->full_clear_id=rt->write_id;
         uint32_t c=g_rsx.clear_color;
         ca[nca].aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;
         ca[nca].colorAttachment=0;
@@ -3653,6 +3762,7 @@ int rsxd_flip_present(uint32_t disp_ea, uint32_t w, uint32_t h){
         g_nretired=0;
     }
     DP_T1(DP_FLIP,t);
+    pc_tick();
     cachestats_dump();
     dprof_dump();
     return r;

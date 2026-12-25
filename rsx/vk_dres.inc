@@ -47,8 +47,7 @@ static int dres_init(int mode, int stereo){
         .pInputAssemblyState=&ia,.pViewportState=&vp,.pRasterizationState=&rs,
         .pMultisampleState=&ms,.pDepthStencilState=&ds,.pColorBlendState=&cb,
         .pDynamicState=&dst,.layout=g_playout,.renderPass=g_pass[0][stereo],.subpass=0};
-    VkResult r=vkCreateGraphicsPipelines(g_dev,pipe_cache(),1,&pci,NULL,
-                                         &g_dres_pipe[stereo][mode]);
+    VkResult r=pc_create(&pci,&g_dres_pipe[stereo][mode]);
     vkDestroyShaderModule(g_dev,vm,NULL); vkDestroyShaderModule(g_dev,fm,NULL);
     if(r){ fprintf(stderr,"[RSXD] dres pipeline -> %d\n",(int)r); return 0; }
     if(g_dres_samp) return 1;
@@ -76,6 +75,7 @@ static void dres_done(Surf* dst, Surf* const* src, uint32_t n, int mode){
     for(uint32_t i=0;i<n;i++) dst->dres_src[i]=src[i]?src[i]->zver:0;
     dst->dres_n=n; dst->dres_mode=mode;
     dst->dres_cver=dst->cver=++g_surf_ver;
+    dst->write_id=++g_surface_write_id;
 }
 
 static VkImageView dres_atlas(uint32_t ea, uint32_t w, uint32_t h,
@@ -87,7 +87,8 @@ static VkImageView dres_atlas(uint32_t ea, uint32_t w, uint32_t h,
     uint32_t bh=first->h;
     uint32_t zp=first->zpitch?first->zpitch:first->w*4u;
     Surf* band[8]; VkDescriptorSet dset[8];
-    for(uint32_t i=0;i<nband&&i<8;i++){
+    if(nband>8) return 0;
+    for(uint32_t i=0;i<nband;i++){
         band[i]=i?dres_find(ea+i*zp*bh,first->w,bh):first;
         if(band[i]==dst) band[i]=0;
         dset[i]=VK_NULL_HANDLE;

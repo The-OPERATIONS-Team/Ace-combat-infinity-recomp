@@ -7,6 +7,7 @@
 void config_enter_folder(void);
 int config_load(void);
 const char* config_get(const char* section, const char* key);
+const char* config_tuning(const char* section, const char* key);
 const char* config_advanced(const char* key);
 
 typedef struct {
