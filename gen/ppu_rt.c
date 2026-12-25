@@ -2996,7 +2996,11 @@ static __declspec(thread) MlaaTrace* mlaa_callback_trace;
 
 int ppu_mlaa_has_input(void){
     static int on=-1;
-    if(on<0) on=config_advanced("PS3_RSX_WB")?1:0;
+    if(on<0){
+        const char* value=config_tuning("Optimizations", "SPU_MLAA");
+        if(value) on=strcmp(value,"0")!=0;
+        else on=config_advanced("PS3_RSX_WB")?1:0;
+    }
     return on;
 }
 

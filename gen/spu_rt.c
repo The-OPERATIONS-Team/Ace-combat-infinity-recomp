@@ -205,6 +205,25 @@ static int lockline_park_set(SpuThread* t, uint32_t us){
     LONG bit = 1L << t->slot;
     uint32_t set = t->ll.valid;
     int changed = 0;
+    if(g_address_wait && us % 1000 == 0 && set){
+        for(int spin = 0; spin < 100 && !changed; spin++){
+            for(uint32_t m = set; m && !changed; m &= m - 1){
+                unsigned i = __builtin_ctz(m);
+                changed = __atomic_load_n(&atom_stripe(t->ll.ea[i])->seq, __ATOMIC_ACQUIRE) != t->ll.seq[i];
+            }
+            if(!changed) YieldProcessor();
+        }
+        if(changed) return 1;
+        if((set & (set - 1)) == 0){
+            unsigned i = __builtin_ctz(set);
+            AtomStripe* st = atom_stripe(t->ll.ea[i]);
+            LONG seen = t->ll.seq[i];
+            InterlockedIncrement(&st->nwao);
+            if(st->seq == seen) WaitOnAddress((void*)&st->seq, &seen, sizeof seen, (us + 999) / 1000);
+            InterlockedDecrement(&st->nwao);
+            return st->seq != seen;
+        }
+    }
     for(uint32_t m = set; m; m &= m - 1)
         InterlockedOr(&atom_stripe(t->ll.ea[__builtin_ctz(m)])->parked, bit);
     for(int pass = 0; pass < 2 && !changed; pass++){
