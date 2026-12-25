@@ -3995,6 +3995,51 @@ static void sysutil_call_guest(uint32_t opd, uint64_t a, uint64_t b, uint64_t c3
     sysutil_call_guest5(opd,a,b,c3,0,0);
 }
 
+/* AVC2 voice transport is not emulated. ACI still waits for the async
+   lifecycle callbacks before it can submit Matching2 LeaveRoom. */
+enum { AVC2_LOADED=1, AVC2_UNLOADED=3, AVC2_JOINED=5, AVC2_LEFT=7 };
+typedef struct { uint32_t callback, argument, event; } Avc2Completion;
+static Avc2Completion avc2_queue[8];
+static unsigned avc2_count;
+static uint32_t avc2_callback, avc2_argument;
+
+static int avc2_request(const char* name, PPUContext* ctx){
+    unsigned event;
+    if(IS("cellSysutilAvc2LoadAsync")) event=AVC2_LOADED;
+    else if(IS("cellSysutilAvc2UnloadAsync")) event=AVC2_UNLOADED;
+    else if(IS("cellSysutilAvc2JoinChatRequest")) event=AVC2_JOINED;
+    else if(IS("cellSysutilAvc2LeaveChatRequest")) event=AVC2_LEFT;
+    else return 0;
+
+    EnterCriticalSection(&g_lock);
+    if(avc2_count==ARRAYSIZE(avc2_queue) ||
+       (event==AVC2_LOADED ? !(uint32_t)R(5) : !avc2_callback)){
+        R(3)=(uint32_t)-1;
+    } else {
+        if(event==AVC2_LOADED){
+            avc2_callback=(uint32_t)R(5);
+            avc2_argument=(uint32_t)R(6);
+        }
+        avc2_queue[avc2_count++]=(Avc2Completion){avc2_callback,avc2_argument,event};
+        if(event==AVC2_UNLOADED) avc2_callback=avc2_argument=0;
+        R(3)=0;
+    }
+    LeaveCriticalSection(&g_lock);
+    return 1;
+}
+
+static void avc2_dispatch(void){
+    Avc2Completion next={0};
+    EnterCriticalSection(&g_lock);
+    if(avc2_count){
+        next=avc2_queue[0];
+        memmove(avc2_queue,avc2_queue+1,--avc2_count*sizeof *avc2_queue);
+    }
+    LeaveCriticalSection(&g_lock);
+    /* Defer reentrant requests until the next cellSysutilCheckCallback. */
+    if(next.callback) sysutil_call_guest(next.callback,next.event,0,next.argument);
+}
+
 static int rtc_valid_date(int year, int month, int day){
     static const int lengths[]={31,28,31,30,31,30,31,31,30,31,30,31};
     if(year<1 || year>9999 || month<1 || month>12 || day<1) return 0;
@@ -4565,6 +4610,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
         R(3)=0; return 1;
     }
 
+    if (!strncmp(name,"cellSysutilAvc2",15) && avc2_request(name,ctx)) return 1;
     if (IS("cellSysutilRegisterCallback")){
         uint32_t s=(uint32_t)R(3)&3; g_sucb[s]=(uint32_t)R(4); g_suarg[s]=(uint32_t)R(5);
         fprintf(stderr,"[SYSUTIL] cb slot %u = opd 0x%x arg 0x%x\n",s,g_sucb[s],g_suarg[s]);
@@ -4591,6 +4637,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
     }
     if (IS("cellWebBrowserShutdown")) { g_browser_event=BROWSER_SHUTDOWN; R(3)=0; return 1; }
     if (IS("cellSysutilCheckCallback")){
+        avc2_dispatch();
         if(g_netstart_phase==1){ sysutil_push(0x0801,0); g_netstart_phase=2; g_netstart_t0=GetTickCount(); }
         else if(g_netstart_phase==2){
             enum RpcnStatus rpcn = rpcn_status();
