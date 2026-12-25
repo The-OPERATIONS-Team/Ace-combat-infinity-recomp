@@ -49,7 +49,7 @@ struct SpuThread {
     SPUContext ctx;
     uint8_t*   ls;
     uint32_t   mfc_lsa, mfc_eah, mfc_eal, mfc_size, mfc_tag;
-    uint32_t   resv_ea; uint8_t resv_data[128]; int resv_valid;
+    uint32_t   resv_ea; uint8_t resv_data[128]; int resv_valid; LONG resv_seq;
     uint32_t   atomic_stat;
     int32_t    poll_tokens;
     int64_t    poll_refill_q;
@@ -67,7 +67,7 @@ struct SpuThread {
     uint32_t   in_mbox[4];  int in_n;
     uint32_t   out_intr[1]; int out_intr_n;
     uint32_t   sig1, sig2;
-    uint32_t   event_mask, event_stat;
+    uint32_t   event_mask; volatile LONG event_stat;
     uint64_t   dec_qpc;
     CRITICAL_SECTION lock;
     CONDITION_VARIABLE cv;
@@ -77,6 +77,7 @@ struct SpuThread {
     uint32_t   stop_code;
 };
 
+#define SPU_EVENT_LR 0x400
 static void lockline_lost(uint32_t line, const SpuThread* by){
     long n = g_all_n; if(n > 16) n = 16;
     for(long i = 0; i < n; i++){
@@ -84,7 +85,7 @@ static void lockline_lost(uint32_t line, const SpuThread* by){
         if(!u || u == by) continue;
         if(!u->resv_valid || u->resv_ea != line) continue;
         u->resv_valid = 0;
-        u->event_stat |= 0x400;
+        InterlockedOr(&u->event_stat, SPU_EVENT_LR);
     }
 }
 
@@ -200,12 +201,49 @@ static void lockline_park(SpuThread* t, AtomStripe* st, LONG seen, uint32_t us){
     }
 }
 
+static int lockline_park_set(SpuThread* t, uint32_t us){
+    LONG bit = 1L << t->slot;
+    uint32_t set = t->ll.valid;
+    int changed = 0;
+    if(g_address_wait && us % 1000 == 0 && set){
+        for(int spin = 0; spin < 100 && !changed; spin++){
+            for(uint32_t m = set; m && !changed; m &= m - 1){
+                unsigned i = __builtin_ctz(m);
+                changed = __atomic_load_n(&atom_stripe(t->ll.ea[i])->seq, __ATOMIC_ACQUIRE) != t->ll.seq[i];
+            }
+            if(!changed) YieldProcessor();
+        }
+        if(changed) return 1;
+        if((set & (set - 1)) == 0){
+            unsigned i = __builtin_ctz(set);
+            AtomStripe* st = atom_stripe(t->ll.ea[i]);
+            LONG seen = t->ll.seq[i];
+            InterlockedIncrement(&st->nwao);
+            if(st->seq == seen) WaitOnAddress((void*)&st->seq, &seen, sizeof seen, (us + 999) / 1000);
+            InterlockedDecrement(&st->nwao);
+            return st->seq != seen;
+        }
+    }
+    for(uint32_t m = set; m; m &= m - 1)
+        InterlockedOr(&atom_stripe(t->ll.ea[__builtin_ctz(m)])->parked, bit);
+    for(int pass = 0; pass < 2 && !changed; pass++){
+        for(uint32_t m = set; m && !changed; m &= m - 1){
+            unsigned i = __builtin_ctz(m);
+            changed = atom_stripe(t->ll.ea[i])->seq != t->ll.seq[i];
+        }
+        if(!pass && !changed) spu_timed_wait(t, t->wake_evt, us);
+    }
+    for(uint32_t m = set; m; m &= m - 1)
+        InterlockedAnd(&atom_stripe(t->ll.ea[__builtin_ctz(m)])->parked, ~bit);
+    return changed;
+}
+
 static LONG lockline_snapshot(SpuThread* t, AtomStripe* st, uint32_t cea, uint8_t* lsl){
     for(;;){
         LONG s = atom_seq_even(st);
         memcpy(lsl, g_main + cea, 128);
         memcpy(t->resv_data, lsl, 128);
-        t->resv_ea = cea; t->resv_valid = 1;
+        t->resv_ea = cea; t->resv_seq = s; t->resv_valid = 1;
         MemoryBarrier();
         if(atom_seq_same(st, s)) return s;
     }
@@ -265,8 +303,9 @@ void ppu_stdcx(PPUContext* ctx, uint8_t* base, uint32_t ea, uint64_t v){
 #define POLL_CAP   4096
 #define POLL_RATE  256
 #define POLL_WAIT_US 250
+#define SPU_IDLE_WAIT_US 1000
 static void spu_poll_work(SpuThread* t){
-    t->poll_tokens = POLL_CAP; t->ll.idle = 0; t->rc.n = 0;
+    t->poll_tokens = POLL_CAP; spd_ll_reset(&t->ll); t->rc.n = 0;
     PTRC(t->slot, PT_WORK, 0, 0);
 }
 
@@ -569,14 +608,21 @@ static void mfc_do(SpuThread* t, uint32_t cmd){
                      park_us = (e && atoi(e) > 0) ? atoi(e) : 1000; }
           uint64_t tag = spd_tag128(lsl);
           uint32_t idle = spd_ll_new(&t->ll, cea, tag);
+          t->ll.seq[spd_ll_slot(cea)] = seen;
           PTRC(t->slot, PT_GETLLAR, cea, (uint32_t)tag);
           if(yat > 0 && idle >= (uint32_t)yat){
               uint64_t tb=spuprof_now();
-              if(pat > 0 && idle >= (uint32_t)pat) lockline_park(t, st, seen, (uint32_t)park_us);
-              else SwitchToThread();
+              if(pat > 0 && idle >= (uint32_t)pat){
+                  if(t->slot >= 16) lockline_park(t, st, seen, (uint32_t)park_us);
+                  else if(!lockline_park_set(t, (uint32_t)park_us)){
+                      uint32_t pass = 2u * (uint32_t)__builtin_popcount(t->ll.valid);
+                      t->ll.idle = (uint32_t)pat > pass ? (uint32_t)pat - pass : 0;
+                  }
+              } else SwitchToThread();
               spuprof_blocked(tb);
               seen = lockline_snapshot(t, st, cea, lsl);
               spd_ll_new(&t->ll, cea, spd_tag128(lsl));
+              t->ll.seq[spd_ll_slot(cea)] = seen;
           } }
         tbl_get(t,"GETLLAR",cea,128);
         t->atomic_stat |= MFC_GETLLAR_SUCCESS;
@@ -584,7 +630,7 @@ static void mfc_do(SpuThread* t, uint32_t cmd){
     }
     case 0xb4: {
         uint32_t cea = ea & ~127u;
-        int ok = 0;
+        int ok = 0, changed = 0;
         PTRC(t->slot, PT_PUTLLC, cea, 1);
         if(cea+128<=g_mainsz && t->resv_valid && t->resv_ea==cea){
             AtomStripe* st = atom_stripe(cea);
@@ -593,10 +639,13 @@ static void mfc_do(SpuThread* t, uint32_t cmd){
                 const uint8_t* lsrc = t->ls + (lsa&~127u);
                 uint8_t* dst = g_main + cea;
                 tbl_put(t,"PUTLLC",cea,128,lsrc);
-                atom_write_begin(st);
-                for(int i=0;i<128;i++)
-                    if(lsrc[i]!=t->resv_data[i]) dst[i]=lsrc[i];
-                atom_write_end(st);
+                changed = memcmp(lsrc, t->resv_data, 128) != 0;
+                if(changed){
+                    atom_write_begin(st);
+                    for(int i=0;i<128;i++)
+                        if(lsrc[i]!=t->resv_data[i]) dst[i]=lsrc[i];
+                    atom_write_end(st);
+                }
                 ok=1;
             }
             ReleaseSRWLockExclusive(&st->lk);
@@ -610,7 +659,7 @@ static void mfc_do(SpuThread* t, uint32_t cmd){
                             t->resv_valid && t->resv_ea==cea, k);
             } }
         t->resv_valid = 0;
-        if(ok){ lockline_lost(cea, t); lockline_wake(cea); }
+        if(changed){ lockline_lost(cea, t); lockline_wake(cea); }
         { static int spumon2 = -1;
           if(spumon2 < 0) spumon2 = config_advanced("PS3_SPUMON") ? 1 : 0;
           if(spumon2){ static volatile long n; long k=InterlockedIncrement(&n);
@@ -795,6 +844,21 @@ static void mfc_do(SpuThread* t, uint32_t cmd){
 static int (*g_intr_hook)(SpuThread*, uint32_t intr, uint32_t data1) = 0;
 void spu_set_intr_hook(int (*h)(SpuThread*, uint32_t, uint32_t)){ g_intr_hook = h; }
 
+static uint32_t spu_wait_event(SpuThread* t){
+    uint32_t v = (uint32_t)t->event_stat & t->event_mask;
+    if(v || t->event_mask != SPU_EVENT_LR || !g_main || t->slot >= 16) return v;
+    if(t->resv_valid){
+        AtomStripe* st = atom_stripe(t->resv_ea);
+        uint64_t tb = spuprof_now();
+        if(st->seq == t->resv_seq) lockline_park(t, st, t->resv_seq, SPU_IDLE_WAIT_US);
+        spuprof_blocked(tb);
+        t->resv_valid = 0;
+    }
+    spd_ll_reset(&t->ll);
+    InterlockedOr(&t->event_stat, SPU_EVENT_LR);
+    return SPU_EVENT_LR;
+}
+
 uint32_t spu_rdch(SPUContext* c, uint32_t ch){
     SpuThread* t = self(c);
     switch(ch){
@@ -820,7 +884,7 @@ uint32_t spu_rdch(SPUContext* c, uint32_t ch){
                                         / (double)fq.QuadPart);
             return c->dec - (uint32_t)ticks;
         }
-        case CH_RdEventStat: return t->event_stat & t->event_mask;
+        case CH_RdEventStat: return spu_wait_event(t);
         case CH_RdMachStat: return 1;
         case CH_RdSRR0: return c->srr0;
         default: return 0;
@@ -883,7 +947,7 @@ void spu_wrch(SPUContext* c, uint32_t ch, uint32_t val){
             c->dec = val; break;
         }
         case CH_WrEventMask: t->event_mask=val; break;
-        case CH_WrEventAck:  t->event_stat &= ~val; break;
+        case CH_WrEventAck:  InterlockedAnd(&t->event_stat, ~(LONG)val); break;
         case CH_WrSRR0:   c->srr0=val; break;
         case CH_SPU_WrOutMbox: {
             spu_poll_work(t);

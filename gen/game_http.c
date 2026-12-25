@@ -37,16 +37,18 @@ static LONG next_generation;
 static INIT_ONCE origin_once = INIT_ONCE_STATIC_INIT;
 static HINTERNET connection;
 static DWORD request_flags;
+static char base_path[512];
 
 static BOOL CALLBACK init_origin(PINIT_ONCE once, PVOID param, PVOID* context)
 {
     (void)once;
     (void)context;
-    wchar_t url[2048], host[256];
+    wchar_t url[2048], host[256], path[512];
     URL_COMPONENTS parts = {
         .dwStructSize = sizeof(parts), .lpszHostName = host, .dwHostNameLength = ARRAYSIZE(host),
         .dwUserNameLength = (DWORD)-1, .dwPasswordLength = (DWORD)-1,
-        .dwUrlPathLength = (DWORD)-1, .dwExtraInfoLength = (DWORD)-1,
+        .lpszUrlPath = path, .dwUrlPathLength = ARRAYSIZE(path),
+        .dwExtraInfoLength = (DWORD)-1,
     };
     const char* value = param;
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1, url, ARRAYSIZE(url)) ||
@@ -54,13 +56,28 @@ static BOOL CALLBACK init_origin(PINIT_ONCE once, PVOID param, PVOID* context)
         (parts.nScheme != INTERNET_SCHEME_HTTP && parts.nScheme != INTERNET_SCHEME_HTTPS) ||
         !parts.dwHostNameLength || !parts.nPort || wcschr(url, L'@') ||
         parts.dwExtraInfoLength ||
-        (parts.dwUrlPathLength && !(parts.dwUrlPathLength == 1 && *parts.lpszUrlPath == L'/'))) {
+        (parts.dwUrlPathLength && (path[0] != L'/' || wcsstr(path, L"//") || wcspbrk(path, L"\\\r\n#")))) {
         fprintf(stderr, "[HTTP] Set [GameServer] Url to an HTTP or HTTPS origin.\n");
         return TRUE;
     }
-    HINTERNET session = WinHttpOpen(L"ACI-CN-Recomp", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    base_path[0] = '\0';
+    if (parts.dwUrlPathLength > 1 || (parts.dwUrlPathLength == 1 && path[0] != L'/')) {
+        while (parts.dwUrlPathLength && path[parts.dwUrlPathLength - 1] == L'/')
+            path[--parts.dwUrlPathLength] = L'\0';
+        if (parts.dwUrlPathLength &&
+            !WideCharToMultiByte(CP_UTF8, 0, path, (int)parts.dwUrlPathLength + 1,
+                                 base_path, sizeof(base_path), NULL, NULL)) {
+            fprintf(stderr, "[HTTP] Set [GameServer] Url to an HTTP or HTTPS origin.\n");
+            return TRUE;
+        }
+    }
+    HINTERNET session = WinHttpOpen(L"ACI-CN-Recomp", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (session && WinHttpSetTimeouts(session, 5000, 5000, 5000, 10000)) {
+    if (!session) {
+        session = WinHttpOpen(L"ACI-CN-Recomp", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    if (session && WinHttpSetTimeouts(session, 5000, 5000, 10000, 15000)) {
         connection = WinHttpConnect(session, host, parts.nPort, 0);
     }
     if (!connection) {
@@ -102,9 +119,12 @@ static uint32_t create_transaction(uint8_t* base, uint64_t size, uint32_t out,
     const char* path = guest_string(base, size, PPU_LW(base, uri + 16), sizeof(slots[0].tx.path));
     if (!method || !*method || !path || *path != '/' || path[1] == '/' ||
         strpbrk(path, "\\\r\n#")) return HTTP_INVALID_URI;
+    char full_path[sizeof(slots[0].tx.path)];
+    int full_len = snprintf(full_path, sizeof(full_path), "%s%s", base_path, path);
+    if (full_len <= 0 || (size_t)full_len >= sizeof(full_path)) return HTTP_INVALID_URI;
     wchar_t wide_method[ARRAYSIZE(slots[0].tx.method)], wide_path[ARRAYSIZE(slots[0].tx.path)];
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, method, -1, wide_method, ARRAYSIZE(wide_method)) ||
-        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide_path, ARRAYSIZE(wide_path)))
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, full_path, -1, wide_path, ARRAYSIZE(wide_path)))
         return HTTP_INVALID_URI;
     for (unsigned i = 0; i < ARRAYSIZE(slots); i++) {
         HttpSlot* slot = &slots[i];
@@ -115,7 +135,7 @@ static uint32_t create_transaction(uint8_t* base, uint64_t size, uint32_t out,
         }
         HttpTransaction* tx = &slot->tx;
         strcpy_s(tx->method, sizeof(tx->method), method);
-        strcpy_s(tx->path, sizeof(tx->path), path);
+        strcpy_s(tx->path, sizeof(tx->path), full_path);
         tx->request = WinHttpOpenRequest(connection, wide_method, wide_path, NULL,
                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                          request_flags);
@@ -147,7 +167,7 @@ static uint32_t request_header(HttpTransaction* tx, uint8_t* base, uint64_t size
     /* WinHTTP supplies the configured origin and upload framing. */
     if (!_stricmp(key, "Host") || !_stricmp(key, "Content-Length") ||
         !_stricmp(key, "Transfer-Encoding") || !_stricmp(key, "Connection")) return 0;
-    wchar_t line[256 + 4096 + 2];
+    wchar_t line[256 + 4096 + 4];
     if (swprintf_s(line, ARRAYSIZE(line), L"%hs: %hs", key, value) < 0)
         return HTTP_INVALID_VALUE;
     DWORD mode = WINHTTP_ADDREQ_FLAG_ADD;
@@ -165,7 +185,12 @@ static uint32_t send_request(HttpTransaction* tx, uint8_t* base, uint64_t size,
         if (!tx->length) tx->length = count;
         if (count > tx->length) return HTTP_INVALID_VALUE;
         if (!WinHttpSendRequest(tx->request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                count ? base + data : NULL, count, tx->length, 0)) return network_error(tx);
+                                count ? base + data : NULL, count, tx->length, 0)) {
+            if (GetLastError() != ERROR_WINHTTP_CONNECTION_ERROR || count != tx->length ||
+                !WinHttpSendRequest(tx->request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                    count ? base + data : NULL, count, tx->length, 0))
+                return network_error(tx);
+        }
         tx->started = 1;
     } else if (count) {
         if (count > tx->length - tx->sent) return HTTP_INVALID_VALUE;
@@ -276,6 +301,8 @@ static uint32_t transaction_call(HttpTransaction* tx, const char* name, PPUConte
         return request_header(tx, base, size, arg, !strcmp(name, "cellHttpRequestSetHeader"));
     if (!strcmp(name, "cellHttpSendRequest"))
         return send_request(tx, base, size, arg, (uint32_t)ctx->r[5], (uint32_t)ctx->r[6]);
+    if (!strncmp(name, "cellHttpRequest", 15) || !strncmp(name, "cellHttpTransaction", 19))
+        return 0;
 
     uint32_t error = receive_headers(tx);
     if (error) return error;

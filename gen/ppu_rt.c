@@ -3,6 +3,8 @@
 #include "spu_runtime.h"
 #include "rsx.h"
 #include "vk_present.h"
+#include "menu.h"
+#include "settings.h"
 #include "hprof.h"
 #include "statecap.h"
 #include "capture.h"
@@ -37,7 +39,6 @@ static uint32_t  g_heap = 0x1f000000u;
 static uint32_t  g_heap_hi;
 static CRITICAL_SECTION g_lock;
 static unsigned gcm_frame_rate_limit = 30;
-static unsigned gcm_read_frame_rate_limit(void);
 
 static __declspec(thread) uint64_t t_gid;
 static uint32_t g_curfn_decl_dummy;
@@ -1442,7 +1443,7 @@ static DWORD WINAPI evfprof_dump(LPVOID p);
 static void ppu_statecap(const char* dir);
 void ppu_rt_init(uint8_t* base, uint64_t size){
     load_system_language();
-    gcm_frame_rate_limit = gcm_read_frame_rate_limit();
+    gcm_frame_rate_limit = (unsigned)settings_at_start(SETTING_FRAME_RATE);
     fprintf(stderr, "[GCM] Frame rate limit: %u FPS\n", gcm_frame_rate_limit);
     g_base=base; g_size=size;
     statecap_init(base,size);
@@ -2833,19 +2834,60 @@ double ppu_ui_frame_step(void){
     return frames < 3.0 ? frames : 3.0;
 }
 
-static unsigned gcm_read_frame_rate_limit(void){
-    const char* value = config_get("Video", "FrameRateLimit");
-    if(!value) return 30;
-    char* end;
-    long fps = strtol(value, &end, 10);
-    if(*end || fps < 30 || fps > 240){
-        fprintf(stderr, "[GCM] FrameRateLimit must be an integer from 30 to 240. Using 30.\n");
-        return 30;
+int ppu_ui_whole_frames(double* rest){
+    *rest += ppu_ui_frame_step() * (1000.0 / 1001.0);
+    int frames = (int)*rest;
+    *rest -= frames;
+    return frames;
+}
+
+static int scene_held;
+static int scene_timed;
+
+int ppu_scene_hold(PPUContext* ctx){
+    if(!scene_timed) return 0;
+    if(scene_held) return 1;
+    ctx->f[31] = 1.0f / 30.0f;
+    return 0;
+}
+
+int ppu_scene_update(PPUContext* ctx, uint8_t* base, PPCFunc update){
+    static double owed;
+    static uint32_t last_frame;
+    if(!ppu_gcm_extended_frame_rate()){
+        update(ctx, base);
+        return 0;
     }
-    return (unsigned)fps;
+    uint64_t toc = ctx->r[2], scene = ctx->r[3], lr = ctx->lr;
+    uint32_t frame = PPU_LW(base, 0xe94440 + 0x2c);
+    int steps = 1;
+    if(frame - last_frame > 2) owed = 0.0;
+    else steps = ppu_ui_whole_frames(&owed);
+    last_frame = frame;
+
+    scene_timed = 1;
+    scene_held = steps == 0;
+    update(ctx, base);
+    for(int i = 1; i < steps && !PPU_LW(base, (uint32_t)scene + 4); i++){
+        ctx->r[2] = toc;
+        ctx->r[3] = scene;
+        ctx->lr = lr;
+        ctx->f[1] = 0.0;
+        update(ctx, base);
+    }
+    scene_timed = 0;
+    scene_held = 0;
+    return 1;
+}
+
+static long long gcm_flip_period(long long ticks_per_second){
+    long long limit = settings_get(SETTING_FRAME_RATE);
+    if((limit > 30) != (gcm_frame_rate_limit > 30)) limit = gcm_frame_rate_limit;
+    return (ticks_per_second + limit - 1) / limit;
 }
 
 void   rsxd_bench_reset(void);
+void   rsxd_guest_sync(void);
 double rsxd_bench_line(char* out, size_t cap, int frames);
 
 static uint32_t* g_bench_us;
@@ -2952,6 +2994,16 @@ typedef struct {
 
 static __declspec(thread) MlaaTrace* mlaa_callback_trace;
 
+int ppu_mlaa_has_input(void){
+    static int on=-1;
+    if(on<0){
+        const char* value=config_tuning("Optimizations", "SPU_MLAA");
+        if(value) on=strcmp(value,"0")!=0;
+        else on=config_advanced("PS3_RSX_WB")?1:0;
+    }
+    return on;
+}
+
 /* The guest loop at 0xaca070 advances even on rejection. At 0x1e012748
    the SPURS mask check returns 0x80410905 without setting the signal bit.
    Retry only that submission, never the already accepted jobs. */
@@ -3045,7 +3097,6 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
     LARGE_INTEGER qpf; QueryPerformanceFrequency(&qpf);
     long long vb_period = qpf.QuadPart / 60;
     const int extended_frame_rate = ppu_gcm_extended_frame_rate();
-    const long long flip_period = (qpf.QuadPart + gcm_frame_rate_limit - 1) / gcm_frame_rate_limit;
     long long next_flip_q = 0;
     { const char* e = config_advanced("PS3_VBLANK_MS");
       if(e){ int v=atoi(e); if(v>=4&&v<=33) vb_period = qpf.QuadPart*v/1000; } }
@@ -3115,6 +3166,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
                 uint32_t o=get, callret=0; int guard=0, stalled=0;
                 uint64_t acq_spin_q=0;
                 park_ea=0;
+                rsxd_guest_sync();
                 static uint32_t sem_off;
                 static uint32_t stall_hdr; static DWORD stall_since;
                 static uint32_t jts_off; static DWORD jts_since;
@@ -3171,6 +3223,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
                     for(uint32_t i=0;i<cnt && o!=put;i++,o+=4,aea+=4,arun-=4){
                         if(arun<4){ aea=gcm_ioff2ea_run(o,&arun); if(!aea) break; }
                         uint32_t arg=PPU_LW(g_base,aea), m=mth+(ni?0:i*4);
+                        if(m==0x050||m==0x068||m==0x06c||m==0x1d70||m==0x1d74||m==0xeb00) rsxd_guest_sync();
                         if(m==0x050){ PPU_STW(g_base,gcm_ctrl_ea+8,arg); }
                         else if(m==0x064||m==0x1d6c) sem_off=arg;
                         else if(m==0x068){
@@ -3279,7 +3332,7 @@ static DWORD WINAPI gcm_vblank_main(LPVOID p){
         int flip_due = extended_frame_rate ? qnow.QuadPart >= next_flip_q
                                            : gcm_flip_mode != 2 || vb_now;
         if(flip_due && InterlockedExchange(&gcm_flip_pending,0)){
-            next_flip_q = qnow.QuadPart + flip_period;
+            next_flip_q = qnow.QuadPart + gcm_flip_period(qpf.QuadPart);
             gcm_flip_status=0;
             DWORD tq = gcm_flip_queued_t;
             DWORD tf0 = GetTickCount();
@@ -3687,6 +3740,7 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
             pad_stick(sp.rx,sp.ry,(int)rdz,rsn,rcv,&rx,&ry);
         }
     }
+    menu_pad_input(d1, d2, lx, ly);
     if(focused){
         #define KD(vk) (GetAsyncKeyState(vk) & 0x8000)
         if(KD(VK_RETURN)) d1 |= 1u<<3;
@@ -3704,6 +3758,16 @@ static int pad_host_read(uint16_t w[24], uint8_t trig[2]){
         if(KD('I')) ry = 0;   if(KD('K')) ry = 255;
         if(KD('J')) rx = 0;   if(KD('L')) rx = 255;
         #undef KD
+    }
+    static uint16_t held_d1, held_d2;
+    if(menu_is_open()){
+        held_d1 = d1; held_d2 = d2;
+        d1 = d2 = 0;
+        lx = ly = rx = ry = 0x80;
+        trig[0] = trig[1] = 0;
+    } else {
+        held_d1 &= d1; held_d2 &= d2;
+        d1 &= ~held_d1; d2 &= ~held_d2;
     }
     w[0]=0; w[1]=0; w[2]=d1; w[3]=d2;
     w[4]=(uint16_t)rx; w[5]=(uint16_t)ry; w[6]=(uint16_t)lx; w[7]=(uint16_t)ly;
@@ -4337,6 +4401,123 @@ static int misc_hle(const char* name, PPUContext* ctx){
         }
         R(3)=0; return 1;
     }
+    if (IS("cellRtcGetDayOfWeek")){
+        int64_t y=(int32_t)R(3), m=(int32_t)R(4), d=(int32_t)R(5);
+        if(y<1||m<1||m>12||d<1||d>31){ R(3)=0x80510601u; return 1; }
+        y-= m<=2; int64_t era=(y>=0?y:y-399)/400; uint64_t yoe=(uint64_t)(y-era*400);
+        uint64_t doy=(153*(uint64_t)(m>2?m-3:m+9)+2)/5+(uint64_t)d-1;
+        uint64_t doe=yoe*365+yoe/4-yoe/100+doy;
+        int64_t days=era*146097+(int64_t)doe-306;
+        R(3)=(uint64_t)((days+1)%7); return 1;
+    }
+    if (IS("cellRtcTickAddSeconds")||IS("cellRtcTickAddMinutes")||IS("cellRtcTickAddHours")||
+        IS("cellRtcTickAddDays")||IS("cellRtcTickAddWeeks")){
+        uint32_t dst=(uint32_t)R(3), src=(uint32_t)R(4);
+        int64_t delta=(int64_t)R(5);
+        if(!dst||!src||(uint64_t)dst+8>g_size||(uint64_t)src+8>g_size){ R(3)=0x80510602u; return 1; }
+        int64_t scale=1000000ll;
+        if(IS("cellRtcTickAddMinutes")) scale*=60ll;
+        else if(IS("cellRtcTickAddHours")) scale*=3600ll;
+        else if(IS("cellRtcTickAddDays")) scale*=86400ll;
+        else if(IS("cellRtcTickAddWeeks")) scale*=604800ll;
+        uint64_t base_us=PPU_LD(g_base,src);
+        int64_t res=(int64_t)base_us + delta * scale;
+        PPU_STD(g_base,dst,res<0?0ull:(uint64_t)res);
+        R(3)=0; return 1;
+    }
+    if (IS("cellRtcTickAddMonths")){
+        uint32_t dst=(uint32_t)R(3), src=(uint32_t)R(4);
+        int64_t add=(int64_t)(int32_t)R(5);
+        if(!dst||!src||(uint64_t)dst+8>g_size||(uint64_t)src+8>g_size){ R(3)=0x80510602u; return 1; }
+        uint64_t us=PPU_LD(g_base,src);
+        uint64_t days=us/86400000000ull, rem=us%86400000000ull;
+        int64_t z=(int64_t)days+306;
+        int64_t era=(z>=0?z:z-146096)/146097; uint64_t doe=(uint64_t)(z-era*146097);
+        uint64_t yoe=(doe-doe/1460+doe/36524-doe/146096)/365;
+        int64_t y=(int64_t)yoe+era*400;
+        uint64_t doy=doe-(365*yoe+yoe/4-yoe/100);
+        uint64_t mp=(5*doy+2)/153; int64_t d=(int64_t)(doy-(153*mp+2)/5+1), m=(int64_t)(mp<10?mp+3:mp-9);
+        if(m<=2) y++;
+        int64_t total_m=(y-1)*12+(m-1)+add;
+        if(total_m<0) total_m=0;
+        y=total_m/12+1; m=total_m%12+1;
+        static const int mdays[12]={31,28,31,30,31,30,31,31,30,31,30,31};
+        int maxd=mdays[m-1]+(m==2&&((y%4==0&&y%100!=0)||y%400==0)?1:0);
+        if(d>maxd) d=maxd;
+        int64_t y2=y-(m<=2); int64_t era2=(y2>=0?y2:y2-399)/400; uint64_t yoe2=(uint64_t)(y2-era2*400);
+        uint64_t doy2=(153*(uint64_t)(m>2?m-3:m+9)+2)/5+(uint64_t)d-1;
+        uint64_t doe2=yoe2*365+yoe2/4-yoe2/100+doy2;
+        int64_t days2=era2*146097+(int64_t)doe2-306;
+        PPU_STD(g_base,dst,(uint64_t)days2*86400000000ull+rem);
+        R(3)=0; return 1;
+    }
+    if (IS("cellRtcParseDateTime")){
+        uint32_t tk=(uint32_t)R(3), str=(uint32_t)R(4);
+        if(!tk||!str||(uint64_t)tk+8>g_size||str>=g_size){ R(3)=0x80510602u; return 1; }
+        size_t maxn=(size_t)(g_size-str); if(maxn>128) maxn=128;
+        const char* s=(const char*)(g_base+str);
+        if(!memchr(s,0,maxn)){ R(3)=0x80510601u; return 1; }
+        int yr=0, mo=0, da=0, hh=0, mm=0, ss=0, n=0;
+        if(sscanf(s,"%d-%d-%d%*1[Tt ]%d:%d:%d%n",&yr,&mo,&da,&hh,&mm,&ss,&n)<6 &&
+           sscanf(s,"%d/%d/%d%*1[Tt ]%d:%d:%d%n",&yr,&mo,&da,&hh,&mm,&ss,&n)<6){
+            R(3)=0x80510601u; return 1;
+        }
+        if(yr<1||mo<1||mo>12||da<1||da>31||hh<0||hh>23||mm<0||mm>59||ss<0||ss>60){
+            R(3)=0x80510601u; return 1;
+        }
+        const char* p=s+n;
+        uint64_t frac_us=0;
+        if(*p=='.'){
+            p++;
+            uint64_t place=100000ull;
+            while(*p>='0'&&*p<='9'){
+                if(place){ frac_us+=(uint64_t)(*p-'0')*place; place/=10; }
+                p++;
+            }
+        }
+        int64_t tz_min=0;
+        if(*p=='+'||*p=='-'){
+            int sign=(*p=='-')?-1:1; p++;
+            int tzh=0, tzm=0;
+            if(sscanf(p,"%2d:%2d",&tzh,&tzm)>=1 || sscanf(p,"%2d%2d",&tzh,&tzm)>=1)
+                tz_min=sign*(tzh*60+tzm);
+        }
+        int64_t y=yr-(mo<=2); int64_t era=(y>=0?y:y-399)/400; uint64_t yoe=(uint64_t)(y-era*400);
+        uint64_t doy=(153*(uint64_t)(mo>2?mo-3:mo+9)+2)/5+(uint64_t)da-1;
+        uint64_t doe=yoe*365+yoe/4-yoe/100+doy;
+        int64_t days=era*146097+(int64_t)doe-306;
+        int64_t us=days*86400000000ll + (int64_t)hh*3600000000ll + (int64_t)mm*60000000ll
+                   + (int64_t)ss*1000000ll + (int64_t)frac_us - tz_min*60000000ll;
+        PPU_STD(g_base,tk,us<0?0ull:(uint64_t)us);
+        R(3)=0; return 1;
+    }
+    if (IS("cellRtcFormatRfc3339")||IS("cellRtcFormatRfc3339LocalTime")){
+        uint32_t out=(uint32_t)R(3), tk=(uint32_t)R(4);
+        int tz_min=IS("cellRtcFormatRfc3339")?(int32_t)R(5):0;
+        if(!out||!tk||(uint64_t)out+32>g_size||(uint64_t)tk+8>g_size){ R(3)=0x80510602u; return 1; }
+        int64_t us=(int64_t)PPU_LD(g_base,tk)+(int64_t)tz_min*60000000ll;
+        if(us<0) us=0;
+        uint64_t days=(uint64_t)us/86400000000ull, rem=(uint64_t)us%86400000000ull;
+        int64_t z=(int64_t)days+306;
+        int64_t era=(z>=0?z:z-146096)/146097; uint64_t doe=(uint64_t)(z-era*146097);
+        uint64_t yoe=(doe-doe/1460+doe/36524-doe/146096)/365;
+        int64_t y=(int64_t)yoe+era*400;
+        uint64_t doy=doe-(365*yoe+yoe/4-yoe/100);
+        uint64_t mp=(5*doy+2)/153, d=doy-(153*mp+2)/5+1, m=mp<10?mp+3:mp-9;
+        if(m<=2) y++;
+        unsigned hh=(unsigned)(rem/3600000000ull), mm=(unsigned)(rem/60000000ull%60);
+        unsigned ss=(unsigned)(rem/1000000ull%60), cs=(unsigned)((rem%1000000ull)/10000ull);
+        char buf[40];
+        if(tz_min==0)
+            snprintf(buf,sizeof buf,"%04lld-%02llu-%02lluT%02u:%02u:%02u.%02uZ",(long long)y,(unsigned long long)m,(unsigned long long)d,hh,mm,ss,cs);
+        else {
+            int az=tz_min<0?-tz_min:tz_min;
+            snprintf(buf,sizeof buf,"%04lld-%02llu-%02lluT%02u:%02u:%02u.%02u%c%02d:%02d",
+                     (long long)y,(unsigned long long)m,(unsigned long long)d,hh,mm,ss,cs,tz_min<0?'-':'+',az/60,az%60);
+        }
+        memcpy(g_base+out,buf,strlen(buf)+1);
+        R(3)=0; return 1;
+    }
 
     if (IS("cellSysutilRegisterCallback")){
         uint32_t s=(uint32_t)R(3)&3; g_sucb[s]=(uint32_t)R(4); g_suarg[s]=(uint32_t)R(5);
@@ -4597,6 +4778,33 @@ static int misc_hle(const char* name, PPUContext* ctx){
             R(3) = 0x8002ab01u;
         else R(3) = _strnicmp((char*)g_base+a,(char*)g_base+b,17) ? 0x8002ab0fu : 0;
         return 1;
+    }
+    { static volatile LONG bw_status;
+      if (IS("sceNpUtilBandwidthTestInitStart")) {
+          InterlockedExchange(&bw_status, 2);
+          R(3) = 0; return 1;
+      }
+      if (IS("sceNpUtilBandwidthTestGetStatus")) {
+          R(3) = (uint64_t)(uint32_t)InterlockedCompareExchange(&bw_status, 0, 0);
+          return 1;
+      }
+      if (IS("sceNpUtilBandwidthTestShutdown")) {
+          uint32_t out = (uint32_t)R(3);
+          if (out && (uint64_t)out + 24 <= g_size) {
+              double bps = 100000000.0;
+              uint64_t bits; memcpy(&bits, &bps, 8);
+              PPU_STD(g_base, out + 0, bits);
+              PPU_STD(g_base, out + 8, bits);
+              PPU_STW(g_base, out + 16, 0);
+              PPU_STW(g_base, out + 20, 0);
+          }
+          InterlockedExchange(&bw_status, 0);
+          R(3) = 0; return 1;
+      }
+      if (IS("sceNpUtilBandwidthTestAbort")) {
+          InterlockedExchange(&bw_status, 0);
+          R(3) = 0; return 1;
+      }
     }
     if (signaling_hle(name,ctx,g_base,g_size)) return 1;
     if (game_matching_hle(name,ctx,g_base,g_size)) return 1;
@@ -5001,7 +5209,7 @@ static int spu_intr_route(SpuThread* st, uint32_t intr, uint32_t data1){
             if(g_evfprof>0){ int hw=0; for(int i=0;i<6;i++) if(f->w[i].tid){hw=1;break;}
                 if(hw){ LARGE_INTEGER q; QueryPerformanceCounter(&q); f->p_set_qpc=q.QuadPart; } }
             WakeAllConditionVariable(&f->cv); LeaveCriticalSection(&f->cs);
-            if(event_log && (k<=32||(k%32)==0))
+            if(event_log && (k<=32||(k%4096)==0))
                 fprintf(stderr,"[SPU-EVF] %lu set id=0x%x bit=%u (n=%ld)\n",
                         (unsigned long)GetTickCount(),data1,bit,k);
         } else if (event_log && k<=32)

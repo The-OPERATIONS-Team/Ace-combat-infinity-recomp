@@ -2,6 +2,7 @@
 #include "rsx.h"
 #include "gcm_state.h"
 #include "vk_draw.h"
+#include "vr.h"
 #include "capture.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -127,6 +128,7 @@ void rsx_method(uint32_t m, uint32_t arg){
     if(m>=0x0a80&&m<0x0b00) return;
     if(m>=0x1480&&m<0x1500) return;
     if(m>=0xa400&&m<0xa800){ g_ev_inline++; rsxd_i2d_word(arg); return; }
+    if(m==0x0100){ vr_receive_word(arg); return; }
 
     switch(m){
     case 0x0000: case 0x0100: case 0x0104: case 0x0110: case 0x0140:

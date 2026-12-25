@@ -7,6 +7,8 @@ typedef struct {
     uint32_t nconst;
     uint32_t vtex_half_mask;
     float point_scale, point_size_limit;
+    int stereo, plane, nmatrix;
+    const uint16_t* matrix;
 } VpProgram;
 
 int vp_translate(const VpProgram* p, uint32_t* out, int cap,

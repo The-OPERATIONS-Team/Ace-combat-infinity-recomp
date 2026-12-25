@@ -4,6 +4,16 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 add_compile_options(-O1 -w -march=x86-64-v3)
 set_source_files_properties(
+  ../rsx/vk_draw.c
+  ../rsx/gcm_decode.c
+  ../rsx/tex_decode.c
+  ../rsx/fp_decode.c
+  ../rsx/fp_spirv.c
+  ../rsx/vp_spirv.c
+  ../rsx/spv.c
+  ../rsx/vr.c
+  PROPERTIES COMPILE_OPTIONS "-O2")
+set_source_files_properties(
   spu_body_spu_auto_d3a180.c
   PROPERTIES COMPILE_OPTIONS "-O0")
 set_source_files_properties(
@@ -76,7 +86,9 @@ add_executable(game
   ppc_main.c
   ppc_hle.c
   ppu_rt.c
+  vr_camera.c
   config.c
+  settings.c
   rpcn.c
   rpcn_password.c
   game_http.c
@@ -94,6 +106,10 @@ add_executable(game
   ../rsx/statecap.c
   ../rsx/hprof.c
   ../rsx/vk_present.c
+  ../rsx/menu.c
+  ../rsx/overlay.c
+  ../rsx/vr.c
+  ../rsx/xr.c
   ../rsx/vp_decode.c
   ../rsx/fp_decode.c
   ../rsx/spv.c
@@ -364,7 +380,7 @@ set(RSX_SDL3_ROOT "C:/SDL3" CACHE PATH "SDL3 (MSVC devel) root")
 target_include_directories(game PRIVATE "$ENV{VULKAN_SDK}/Include"
   "${RSX_SDL3_ROOT}/include" "${CMAKE_CURRENT_SOURCE_DIR}/../rsx")
 target_link_libraries(game PRIVATE "$ENV{VULKAN_SDK}/Lib/vulkan-1.lib"
-  "${RSX_SDL3_ROOT}/lib/x64/SDL3.lib" user32 gdi32 ws2_32 secur32 crypt32 winhttp)
+  "${RSX_SDL3_ROOT}/lib/x64/SDL3.lib" user32 gdi32 ws2_32 secur32 crypt32 winhttp advapi32)
 add_custom_command(TARGET game POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RSX_SDL3_ROOT}/lib/x64/SDL3.dll" $<TARGET_FILE_DIR:game>)
 add_custom_command(TARGET game POST_BUILD
@@ -376,6 +392,7 @@ set_property(TARGET game APPEND PROPERTY LINK_DEPENDS
 
 add_executable(rsxreplay
   config.c
+  settings.c
   ../rsx/replay_main.c
   ../rsx/capture.c
   ../rsx/lz4mini.c
@@ -385,6 +402,10 @@ add_executable(rsxreplay
   ../rsx/rsx_core.c
   ../rsx/gcm_decode.c
   ../rsx/vk_present.c
+  ../rsx/menu.c
+  ../rsx/overlay.c
+  ../rsx/vr.c
+  ../rsx/xr.c
   ../rsx/vp_decode.c
   ../rsx/fp_decode.c
   ../rsx/spv.c
@@ -400,7 +421,7 @@ target_include_directories(rsxreplay PRIVATE "$ENV{VULKAN_SDK}/Include"
 set_property(SOURCE
   ../rsx/capture.c ../rsx/fp_spirv.c ../rsx/gcm_decode.c ../rsx/hprof.c
   ../rsx/ptrace.c ../rsx/replay_main.c ../rsx/statecap.c ../rsx/vk_draw.c
-  ../rsx/vk_present.c ../rsx/vp_spirv.c
+  ../rsx/vk_present.c ../rsx/vp_spirv.c ../rsx/menu.c ../rsx/overlay.c ../rsx/xr.c
   APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(rsxreplay PRIVATE "$ENV{VULKAN_SDK}/Lib/vulkan-1.lib"
-  "${RSX_SDL3_ROOT}/lib/x64/SDL3.lib" user32 gdi32)
+  "${RSX_SDL3_ROOT}/lib/x64/SDL3.lib" user32 gdi32 advapi32)
