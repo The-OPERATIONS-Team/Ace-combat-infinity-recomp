@@ -2841,6 +2841,30 @@ int ppu_ui_whole_frames(double* rest){
     return frames;
 }
 
+/* Menu shots have both a sequence clock and integer per-track counters.
+   Tick the entire player together so the camera never outruns the cut. */
+void ppu_menu_camera_update(PPUContext* ctx, uint8_t* base, PPCFunc update){
+    static double owed;
+    static uint32_t last_frame;
+    if(!ppu_gcm_extended_frame_rate()){
+        update(ctx, base);
+        return;
+    }
+    uint32_t frame = PPU_LW(base, 0xe9446c);
+    int steps = 1;
+    if(frame - last_frame > 2) owed = 0.0;
+    else steps = ppu_ui_whole_frames(&owed);
+    last_frame = frame;
+
+    uint64_t toc = ctx->r[2], player = ctx->r[3], lr = ctx->lr;
+    for(int i = 0; i < steps; i++){
+        ctx->r[2] = toc;
+        ctx->r[3] = player;
+        ctx->lr = lr;
+        update(ctx, base);
+    }
+}
+
 static int scene_held;
 static int scene_timed;
 
