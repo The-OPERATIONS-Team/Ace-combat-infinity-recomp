@@ -43,6 +43,7 @@ typedef struct {
     uint16_t app_request_id;
     uint64_t room;
     unsigned server_count;
+    uint32_t sole_world;
     RpcnJob* discovery;
     char title[12], npid[RPCN_NPID_SIZE];
 } Context;
@@ -439,6 +440,7 @@ static void room_peers(uint8_t* bytes, uint32_t at, PbView reply)
 static uint32_t decode_reply(Request* request, const uint8_t* reply, size_t size)
 {
     unsigned command = request->command;
+    if (command == WORLD_LIST) context.sole_world = 0;
     if (!reply || !size) return CONNECTION_CLOSED;
     uint32_t error = rpcn_error(reply[0]);
     if (error) return error;
@@ -460,6 +462,8 @@ static uint32_t decode_reply(Request* request, const uint8_t* reply, size_t size
         if (size < 5) return SERVER_FAILURE;
         uint64_t count = read_le(reply + 1, 4);
         if (count > MAX_SERVERS || size != 5 + 4 * count) return SERVER_FAILURE;
+        if (context.server_count == 1 && request->server == context.servers[0] && count == 1)
+            context.sole_world = (uint32_t)read_le(reply + 5, 4);
         allocate(data, 8, 4);
         uint32_t at = array(data, 0, 4, (unsigned)count, 60, 4);
         for (unsigned i = 0; i < count; i++)
@@ -608,9 +612,16 @@ static void write_mask(PbWriter* w, unsigned tag, Guest g, uint32_t field, int r
     } else pb_number(w, tag, quad(g, ptr));
 }
 
+// Team Deathmatch can pass zero or a stale world ID on single-world RPCN.
+// RPCN rejects such creates and returns no search results for that scope.
+static uint32_t room_world(uint32_t world, uint64_t lobby)
+{
+    return !lobby && context.sole_world ? context.sole_world : world;
+}
+
 static void write_create(PbWriter* w, Guest g, uint32_t p)
 {
-    pb_number(w, 1, word(g, p));
+    pb_number(w, 1, room_world(word(g, p), quad(g, p + 8)));
     pb_number(w, 2, quad(g, p + 8));
     pb_number(w, 3, word(g, p + 16));
     pb_number(w, 4, word(g, p + 20));
@@ -646,7 +657,7 @@ static void write_request(PbWriter* w, unsigned command, Guest g, uint32_t p)
     case CREATE_ROOM: write_create(w, g, p); break;
     case SEARCH_ROOM:
         pb_number(w, 1, (uint64_t)(int64_t)(int32_t)word(g, p));
-        pb_number(w, 2, word(g, p + 4));
+        pb_number(w, 2, room_world(word(g, p + 4), quad(g, p + 8)));
         pb_number(w, 3, quad(g, p + 8));
         for (unsigned i = 0; i < 4; i++) pb_number(w, 4 + i, word(g, p + 16 + i * 4));
         write_attrs(w, 8, g, p + 32, 0, 1);
@@ -867,6 +878,7 @@ static uint32_t matching_call(const char* name, PPUContext* ctx, Guest g)
         context.room = 0;
         context.started = 0;
         context.server_count = 0;
+        context.sole_world = 0;
         context.context_event = 0x6f03;
         context.context_error = 0;
         for (unsigned i = 0; i < MAX_REQUESTS; i++) clear_request(&requests[i]);
@@ -1050,6 +1062,7 @@ int game_matching_poll(MatchingEvent* event)
     if (context.started == 1 && (session == RPCN_RECONNECTING || session == RPCN_FAILED)) {
         context.started = 0;
         context.server_count = 0;
+        context.sole_world = 0;
         context.room = 0;
         memset(members_cache, 0, sizeof(members_cache));
         context.context_event = 0x6f03;
