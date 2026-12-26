@@ -26,7 +26,10 @@ static SpuThread* g_all_thr[16]; static volatile long g_all_n;
 static void lockline_lost(uint32_t line, const SpuThread* by);
 static void lockline_wake(uint32_t ea);
 static void spu_statecap(const char* dir);
+static int g_address_wait = 1;
 void spu_rt_set_mainmem(uint8_t* base, uint64_t size){
+    const char* wait = config_tuning("Optimizations", "SPU_LL_ADDRESS_WAIT");
+    g_address_wait = !wait || strcmp(wait,"0") != 0;
     g_main = base; g_mainsz = size;
     statecap_register("spu",spu_statecap);
     timeBeginPeriod(1);
@@ -176,7 +179,17 @@ static void lockline_wake(uint32_t ea){
 }
 
 static void lockline_park(SpuThread* t, AtomStripe* st, LONG seen, uint32_t us){
-    if(t->wake_evt && t->slot < 16){
+    /* Most contended lines change before a kernel wait pays off. Keep the
+       high-resolution timer for fractional milliseconds. The waiter count
+       must be published before rechecking seq to avoid missing a wake. */
+    int address_wait = g_address_wait && us % 1000 == 0;
+    if(address_wait){
+        for(int i=0;i<100;i++){
+            if(__atomic_load_n(&st->seq, __ATOMIC_ACQUIRE) != seen) return;
+            YieldProcessor();
+        }
+    }
+    if(!address_wait && t->wake_evt && t->slot < 16){
         LONG bit = 1L << t->slot;
         InterlockedOr(&st->parked, bit);
         if(st->seq == seen) spu_timed_wait(t, t->wake_evt, us);
@@ -192,6 +205,25 @@ static int lockline_park_set(SpuThread* t, uint32_t us){
     LONG bit = 1L << t->slot;
     uint32_t set = t->ll.valid;
     int changed = 0;
+    if(g_address_wait && us % 1000 == 0 && set){
+        for(int spin = 0; spin < 100 && !changed; spin++){
+            for(uint32_t m = set; m && !changed; m &= m - 1){
+                unsigned i = __builtin_ctz(m);
+                changed = __atomic_load_n(&atom_stripe(t->ll.ea[i])->seq, __ATOMIC_ACQUIRE) != t->ll.seq[i];
+            }
+            if(!changed) YieldProcessor();
+        }
+        if(changed) return 1;
+        if((set & (set - 1)) == 0){
+            unsigned i = __builtin_ctz(set);
+            AtomStripe* st = atom_stripe(t->ll.ea[i]);
+            LONG seen = t->ll.seq[i];
+            InterlockedIncrement(&st->nwao);
+            if(st->seq == seen) WaitOnAddress((void*)&st->seq, &seen, sizeof seen, (us + 999) / 1000);
+            InterlockedDecrement(&st->nwao);
+            return st->seq != seen;
+        }
+    }
     for(uint32_t m = set; m; m &= m - 1)
         InterlockedOr(&atom_stripe(t->ll.ea[__builtin_ctz(m)])->parked, bit);
     for(int pass = 0; pass < 2 && !changed; pass++){
@@ -1134,11 +1166,9 @@ static volatile long g_spindump_fired;
 static void spin_dump(SpuThread* t);
 
 static void spu_thread_prio(void){
-    static int prio = -99;
-    if(prio == -99){
-        const char* e = config_advanced("PS3_SPU_PRIO");
-        prio = e ? atoi(e) : THREAD_PRIORITY_BELOW_NORMAL;
-    }
+    /* Read once per worker. The configuration is immutable after startup. */
+    const char* e = config_tuning("Optimizations", "SPU_THREAD_PRIORITY");
+    int prio = e ? atoi(e) : THREAD_PRIORITY_BELOW_NORMAL;
     if(prio) SetThreadPriority(GetCurrentThread(), prio);
 }
 static DWORD WINAPI spu_thread_main(LPVOID p){

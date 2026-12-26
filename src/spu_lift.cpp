@@ -25,14 +25,15 @@ static std::string byte16(const SpuInsn& d, const char* expr){
     return F("for(int i=0;i<16;i++) %s.b[i]=%s;\n", RT(d).c_str(), expr);
 }
 
-static uint32_t g_lo = 0, g_hi = 0;
-static bool inrange(uint32_t a){ return a >= g_lo && a < g_hi; }
-static std::string jmp(uint32_t a){
-    if (inrange(a)) return F("goto loc_%x;", a);
-    return F("c->pc=0x%x; goto dispatch;", a);
-}
-
-static bool lift_one(std::string& o, const SpuInsn& d, uint32_t pc){
+static bool lift_one(std::string& o, const SpuInsn& d, uint32_t pc,
+                     uint32_t base, std::vector<bool>& entries){
+    auto jmp = [&](uint32_t a){
+        if(a >= base && (a-base)/4 < entries.size()){
+            entries[(a-base)/4] = true;
+            return F("goto loc_%x;", a);
+        }
+        return F("c->pc=0x%x; goto dispatch;", a);
+    };
     if(!d.mnem){ o += F("spu_unimpl(\"?\",0x%x);\n", pc); return false; }
     const char* m = d.mnem;
     auto is=[&](const char* s){ return strcmp(m,s)==0; };
@@ -293,7 +294,12 @@ static std::string lanes_unrolled(const std::string& s){
 
 std::string spu_lift_image(const uint8_t* code, uint32_t base, uint32_t size, uint32_t entry,
                            const char* fname){
-    g_lo = base; g_hi = base + (size & ~3u);
+    // Taking every label's address forces register spills between instructions.
+    // Only duplicate the profiled MLAA task. Other images keep the full table.
+    const bool blocks = !strcmp(fname, "spu_task_a");
+    const uint32_t nslot = size >> 2;
+    std::vector<bool> entries(nslot);
+    if(entry >= base && (entry-base)/4 < nslot) entries[(entry-base)/4] = true;
     std::string body;
     for(uint32_t off=0; off+4<=size; off+=4){
         uint32_t pc = base+off;
@@ -301,30 +307,41 @@ std::string spu_lift_image(const uint8_t* code, uint32_t base, uint32_t size, ui
         SpuInsn d = spu_decode(insn);
         body += F("loc_%x: ", pc);
         std::string one;
-        lift_one(one, d, pc);
+        lift_one(one, d, pc, base, entries);
+        // Include link returns and the continuation of indirect branches.
+        if(off/4+1 < nslot && d.mnem &&
+           (!strncmp(d.mnem, "br", 2) || !strncmp(d.mnem, "bi", 2) || !strcmp(d.mnem, "iret")))
+            entries[off/4+1] = true;
         body += lanes_unrolled(one);
     }
 
-    uint32_t nslot = size >> 2;
-    std::string tab = "    static const void* const labtab[] = {\n";
-    for(uint32_t off=0; off+4<=size; off+=4) tab += F("&&loc_%x,", base+off);
-    tab += "\n    };\n";
-
     std::string out = "#include \"spu_runtime.h\"\n#include <math.h>\n\n";
-    out += F("void %s(SPUContext* c){\n", fname);
-    out += tab;
-    out += F("    if(!c->pc) c->pc=0x%x;\n", entry);
-    out += F("dispatch: { uint32_t _i;"
-             " if(c->pc_bias&&(c->pc<0x%xu||c->pc>=0x%xu)){"
-             " uint32_t _rp=c->pc-(uint32_t)c->pc_bias;"
-             " if(_rp>=0x%xu&&_rp<0x%xu) c->pc=_rp; }"
-             " if(c->pc<0x%xu) return;"
-             " _i=(c->pc-0x%xu)>>2; if(_i>=%uu) return;"
-             " goto *labtab[_i]; }\n",
-             base, base+(size&~3u), base, base+(size&~3u), base, base, nslot);
-    out += body;
-    out += F("    c->pc=0x%xu; return;\n", base+(size&~3u));
-    out += "}\n";
+    auto emit = [&](bool sparse){
+        if(blocks && !sparse)
+            out += F("static void %s_full(SPUContext* c){\n", fname);
+        else
+            out += F("void %s(SPUContext* c){\n", fname);
+        out += "    static const void* const labtab[] = {\n";
+        for(uint32_t i=0; i<nslot; ++i)
+            out += sparse && !entries[i] ? "0," : F("&&loc_%x,", base+i*4);
+        out += "\n    };\n";
+        if(!blocks || sparse) out += F("    if(!c->pc) c->pc=0x%x;\n", entry);
+        out += F("dispatch: { uint32_t _i;"
+                 " if(c->pc_bias&&(c->pc<0x%xu||c->pc>=0x%xu)){"
+                 " uint32_t _rp=c->pc-(uint32_t)c->pc_bias;"
+                 " if(_rp>=0x%xu&&_rp<0x%xu) c->pc=_rp; }"
+                 " if(c->pc<0x%xu) return;"
+                 " _i=(c->pc-0x%xu)>>2; if(_i>=%uu) return;",
+                 base, base+(size&~3u), base, base+(size&~3u), base, base, nslot);
+        // Unknown targets resume at the exact normalized PC in the full body.
+        if(sparse) out += F(" if(!labtab[_i]){ %s_full(c); return; }", fname);
+        out += " goto *labtab[_i]; }\n";
+        out += body;
+        out += F("    c->pc=0x%xu; return;\n", base+(size&~3u));
+        out += "}\n";
+    };
+    emit(false);
+    if(blocks) emit(true);
     out += F("const uint32_t %s_range[2] = {0x%x, 0x%x};\n", fname, base, base+(size&~3u));
     uint32_t soff = (entry>=base && entry-base+16<=size) ? entry-base : 0;
     out += F("const uint32_t %s_sigat = 0x%x;\n", fname, base+soff);

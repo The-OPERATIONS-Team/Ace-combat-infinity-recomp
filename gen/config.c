@@ -153,14 +153,32 @@ int config_load(void)
     return 1;
 }
 
-const char* config_get(const char* section, const char* key)
+static const char* find_value(const char* section, const char* key)
 {
     for (size_t i = entry_count; i > 0; i--) {
         const ConfigEntry* item = &entries[i - 1];
         if (!_stricmp(item->section, section) && !_stricmp(item->key, key))
-            return *item->value ? item->value : NULL;
+            return item->value;
     }
     return NULL;
+}
+
+const char* config_get(const char* section, const char* key)
+{
+    const char* value = find_value(section, key);
+    return value && *value ? value : NULL;
+}
+
+const char* config_tuning(const char* section, const char* key)
+{
+    /* A blank in the new section explicitly selects the built-in default. */
+    const char* value = find_value(section, key);
+    if (!value) value = find_value("Advanced", key);
+    if (!value && !_stricmp(key, "SPU_EVENT_LOG"))
+        value = find_value("Advanced", "SPUEVENTLOG");
+    if (!value && !_stricmp(key, "SPU_THREAD_PRIORITY"))
+        value = find_value("Advanced", "SPU_PRIO");
+    return value && *value ? value : NULL;
 }
 
 const char* config_advanced(const char* key)

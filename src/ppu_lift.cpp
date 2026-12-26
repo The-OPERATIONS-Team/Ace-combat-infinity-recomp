@@ -544,8 +544,8 @@ static bool lift_insn(std::string& o, const ElfImage& elf, uint32_t i, uint32_t 
         case 39:  o+=F("{ uint32_t e=%s & ~1u; ppu_vsh(&ctx->v[%u], (e&0xF)>>1, PPU_LH(base,e)); }\n",ea_x(i).c_str(),RT(i)); break;
         case 135: o+=F("{ uint32_t e=%s; PPU_STB(base,e, ppu_vb(&ctx->v[%u], e&0xF)); }\n",ea_x(i).c_str(),RT(i)); break;
         case 167: o+=F("{ uint32_t e=%s & ~1u; PPU_STH(base,e, ppu_vh(&ctx->v[%u], (e&0xF)>>1)); }\n",ea_x(i).c_str(),RT(i)); break;
-        case 519: case 775: o+=F("{ uint32_t e=%s; int n=e&0xF; for(int k=0;k<16;k++) ppu_vsb(&ctx->v[%u],k,(k<16-n)?PPU_LB(base,e+(uint32_t)k):0); }\n",ea_x(i).c_str(),RT(i)); break;
-        case 551: case 807: o+=F("{ uint32_t e=%s; int n=e&0xF; for(int k=0;k<16;k++) ppu_vsb(&ctx->v[%u],k,(k>=16-n)?PPU_LB(base,e-16u+(uint32_t)k):0); }\n",ea_x(i).c_str(),RT(i)); break;
+        case 519: case 775: o+=F("ppu_load_partial(&ctx->v[%u],base,%s,0);\n",RT(i),ea_x(i).c_str()); break;
+        case 551: case 807: o+=F("ppu_load_partial(&ctx->v[%u],base,%s,1);\n",RT(i),ea_x(i).c_str()); break;
         case 647: case 903: o+=F("{ uint32_t e=%s; int n=e&0xF; for(int k=0;k<16-n;k++) PPU_STB(base,e+(uint32_t)k,ppu_vb(&ctx->v[%u],k)); }\n",ea_x(i).c_str(),RT(i)); break;
         case 679: case 935: o+=F("{ uint32_t e=%s; int n=e&0xF; for(int k=16-n;k<16;k++) PPU_STB(base,e-16u+(uint32_t)k,ppu_vb(&ctx->v[%u],k)); }\n",ea_x(i).c_str(),RT(i)); break;
         case 71:  o+=F("{ uint32_t e=%s & ~3u; int el=(e&0xF)>>2; ctx->v[%u].u32[el]=PPU_LW(base,e); }\n",ea_x(i).c_str(),RT(i)); break;

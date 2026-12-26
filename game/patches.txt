@@ -23,6 +23,7 @@
 0x001a9df0 0xec0041fa guard extern int ppu_gcm_extended_frame_rate(void); extern double ppu_ui_frame_step(void); if (ppu_gcm_extended_frame_rate()) ctx->f[0] = (float)((ctx->f[0] * ctx->f[7] + ctx->f[8]) * ppu_ui_frame_step());
 0x0028fa14 0xfc20f890 guard extern int ppu_scene_hold(PPUContext*); if (ppu_scene_hold(ctx)) goto loc_28fde8;
 0x0029f564 0x4bff03cd replace extern int ppu_scene_update(PPUContext*, uint8_t*, PPCFunc); ctx->lr = 0x29f568ull; if (ppu_scene_update(ctx, base, sub_28f930)) goto loc_29f680;
+0x003de8cc 0x48594395 replace extern void ppu_menu_camera_update(PPUContext*, uint8_t*, PPCFunc); ctx->lr = 0x3de8d0ull; ppu_menu_camera_update(ctx, base, sub_972c60);
 0x00824ee8 0x39290001 guard extern int ppu_gcm_extended_frame_rate(void); if (ppu_gcm_extended_frame_rate()) ctx->r[9] = 2;
 0x0024ab64 0x380000b0 guard extern int ppu_vr_widen_culling(const PPUContext*, uint8_t*); if (ppu_vr_widen_culling(ctx, base)) ctx->r[0] = 0xb0;
 0x004c13a8 0xe8410028 replace extern void ppu_vr_follow_head(uint8_t*); ctx->r[2] = PPU_LD(base, (uint32_t)(ctx->r[1] + 40)); ppu_vr_follow_head(base);
@@ -39,3 +40,4 @@
 0x004b8938 0x81220c58 replace extern void ppu_vr_tag_text(const PPUContext*, uint8_t*); ppu_vr_tag_text(ctx, base); ctx->r[9] = PPU_LW(base, (uint32_t)(ctx->r[2] + 3160));
 0x004bba20 0x801e0000 replace extern uint32_t ppu_vr_begin_text(const PPUContext*, uint8_t*); ctx->r[0] = ppu_vr_begin_text(ctx, base);
 0x004bbea0 0x3d300001 replace extern void ppu_vr_end_texts(const PPUContext*, uint8_t*); ppu_vr_end_texts(ctx, base); ctx->r[9] = ctx->r[16] + 65536;
+0x006157f0 0x4801612d replace extern void ppu_flight_update(PPUContext*, uint8_t*, PPCFunc); ctx->lr = 0x6157f4ull; ppu_flight_update(ctx, base, sub_62b91c);

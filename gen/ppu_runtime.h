@@ -1,6 +1,9 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#if defined(__SSSE3__)
+#include <tmmintrin.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -107,12 +110,54 @@ static inline void ppu_vsb(PPUVec* v, int j, uint8_t b){
     int sh = 8*(3-(j&3)); uint32_t m = 0xFFu<<sh;
     v->u32[j>>2] = (v->u32[j>>2] & ~m) | ((uint32_t)b<<sh);
 }
+/* LVLX/LVRX stay inside one aligned guest block. A right load at
+   offset zero must not touch memory (the EA may be one past a page). */
+static inline void ppu_load_partial(PPUVec* d, const uint8_t* base, uint32_t ea, int right){
+    unsigned n=ea&15;
+    if(right && !n){ memset(d,0,sizeof(*d)); return; }
+#if defined(__SSSE3__)
+    /* Guest byte i occupies host byte i^3. Indices outside [0,15]
+       select zero via PSHUFB's high bit. */
+    __m128i block;
+    memcpy(&block,base+(ea&~15u),16);
+    __m128i order=_mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12);
+    __m128i index=_mm_add_epi8(order,_mm_set1_epi8((int)n-(right?16:0)));
+    if(!right) index=_mm_or_si128(index,_mm_cmpgt_epi8(index,_mm_set1_epi8(15)));
+    __m128i value=_mm_shuffle_epi8(block,index);
+    memcpy(d,&value,16);
+#else
+    PPUVec value={{0}};
+    for(unsigned k=right?16-n:0;k<(right?16:16-n);k++)
+        ppu_vsb(&value,k,base[ea+k-(right?16u:0u)]);
+    *d=value;
+#endif
+}
 static inline void ppu_vperm(PPUVec* d, const PPUVec* a, const PPUVec* b, const PPUVec* c){
+#if defined(__SSSE3__)
+    __m128i x,y,m;
+    memcpy(&x,a,16); memcpy(&y,b,16); memcpy(&m,c,16);
+    /* Reverse byte indices within each word. Bit 4 picks the source. */
+    m=_mm_xor_si128(_mm_and_si128(m,_mm_set1_epi8(31)),_mm_set1_epi8(3));
+    __m128i from_b=_mm_cmpgt_epi8(m,_mm_set1_epi8(15));
+    __m128i v=_mm_or_si128(_mm_shuffle_epi8(x,_mm_or_si128(m,from_b)),
+                           _mm_shuffle_epi8(y,_mm_sub_epi8(m,_mm_set1_epi8(16))));
+    memcpy(d,&v,16);
+#else
     PPUVec r;
     for (int i=0;i<16;i++){ int s = ppu_vb(c,i) & 0x1F; ppu_vsb(&r,i, s<16?ppu_vb(a,s):ppu_vb(b,s-16)); }
     *d = r;
+#endif
 }
 static inline void ppu_vsldoi(PPUVec* d, const PPUVec* a, const PPUVec* b, int shb){
+    /* The lifter supplies an immediate. Whole-word slides preserve the
+       byte order inside each lane, including when d aliases a or b. */
+    if((shb&3)==0){
+        PPUVec words;
+        memcpy(words.u32,a->u32+shb/4,16-shb);
+        memcpy(words.u32+4-shb/4,b->u32,shb);
+        *d=words;
+        return;
+    }
     PPUVec r;
     for (int i=0;i<16;i++){ int s=i+shb; ppu_vsb(&r,i, s<16?ppu_vb(a,s):ppu_vb(b,s-16)); }
     *d = r;

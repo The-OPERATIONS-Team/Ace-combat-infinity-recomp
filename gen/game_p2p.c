@@ -515,8 +515,10 @@ static void incoming(int len, struct sockaddr_in from, uint64_t now)
         if (len != 75 || buffer[2] != 1 || memcmp(buffer+3, "SIGN\3\0\0\0", 8) ||
             !buffer[37] || !memchr(buffer+37, 0, 17) || !_stricmp((char*)buffer+37, self)) return;
         Peer* p = by_name((char*)buffer+37);
+        uint16_t from_port = ntohs(from.sin_port);
         if (p && p->info.status && p->info.ip == from.sin_addr.s_addr &&
-            p->info.port == ntohs(from.sin_port)) {
+            (p->info.port == from_port || (p->info.status == 1 && from_port))) {
+            if (p->info.port != from_port) p->info.port = from_port;
             receive_signal(p, now);
         } else if (sig.id) {
             // A searching client has no room membership yet. Answer its probe
@@ -728,7 +730,7 @@ static int select_ports(PPUContext* ctx, uint8_t* b, uint64_t size)
                 if (!c->open) return -9;
                 Stream* s = c->stream;
                 int read = s ? s->received || s->state == CLOSED || (s->state == LISTENING && accepted(i - FD_BASE)>=0) : c->head != NULL;
-                int write = !s || (s->state == ESTABLISHED && s->pending < STREAM_CAP);
+                int write = !s || (s->state == ESTABLISHED && s->pending < STREAM_CAP) || s->state == CLOSED;
                 if ((j==0 && read) || (j==1 && write) || (j==2 && s && s->state==CLOSED)) {
                     ready[j] |= bit;
                     count++;
@@ -928,6 +930,19 @@ static int socket_call(const char* name, PPUContext* ctx, uint8_t* b, uint64_t s
 int p2p_socket(const char* name, PPUContext* ctx, uint8_t* b, uint64_t size, uint32_t error_addr)
 {
     if (IS("_sys_net_errno_loc")) { ctx->r[3] = error_addr; return 1; }
+    if (IS("inet_addr")) {
+        uint32_t addr = ARG(3);
+        struct in_addr in;
+        if (!addr || addr >= size || !memchr(b + addr, 0, size - addr < 64 ? (size_t)(size - addr) : 64) ||
+            inet_pton(AF_INET, (const char*)(b + addr), &in) != 1) {
+            ctx->r[3] = 0xffffffffu;
+        } else {
+            uint32_t ip;
+            memcpy(&ip, &in.s_addr, 4);
+            ctx->r[3] = __builtin_bswap32(ip);
+        }
+        return 1;
+    }
     if (!IS("socket") && !IS("socketselect") && !IS("socketclose") && !IS("bind") &&
         !IS("getsockname") && !IS("setsockopt") && !IS("getsockopt") &&
         !IS("connect") && !IS("listen") && !IS("accept") && !IS("shutdown") &&

@@ -125,7 +125,15 @@ A few settings in `config.ini`:
 | `[Video] AnisotropicFiltering` | `1` (off) to `16`. Higher values keep the ground sharp when seen from a low angle |
 | `[Video] ShowFps` | `1` displays the frame rate in the upper right corner |
 | `[VR] Enabled` | `1` plays on a VR headset. See [VR](#vr) |
+| `[Optimizations] SPU_LL_ADDRESS_WAIT` | Defaults to 1. Set to 0 for the original SPU event and timer waits. |
+| `[Optimizations] SPU_EVENT_LOG` | Defaults to 0. Set to 1 to log sampled SPU events. |
+| `[Optimizations] SPU_THREAD_PRIORITY` | Defaults to `-1` (below normal). Set to `0` for normal priority. |
+| `[Optimizations] SPU_MLAA` | Blank follows `RSX_WB` (off unless writeback is enabled). Set to `1` to force SPU MLAA on or `0` to force it off. |
+| `[RenderingFixes] RSX_TXLHALF` | Defaults to 1. Set to 0 to disable terrain correction. |
+| `[RenderingFixes] RSX_PSIZEMAX` | Leave blank for the device limit or specify a point size cap in pixels. |
 | `[Advanced] PROF` | Set to `1` to enable the profiler. F7 starts and stops a recording in `out/` |
+
+The optimization and rendering settings above also accept legacy entries in `[Advanced]`, including `SPU_PRIO` for worker priority. A key in its new section takes precedence, including a blank value that restores the default.
 
 Put other runtime and replay diagnostic settings under `[Advanced]`. Use their previous names without the `PS3_` prefix, for example `RSXTRACE = 1`. For switches enabled by the presence of a value, leave the value blank to disable them. Put comments on separate lines.
 
@@ -174,7 +182,7 @@ The client derives the RPCN login value in memory using the same algorithm as RP
 
 ### ACI game server
 
-Configure RPCN as above and run ACI-CN-Game-Server. Put its HTTP origin in `[GameServer] Url` and point `[Game] TssDir` at the folder containing your RPCS3 `NPWR04428_00-*.tss` files. The default TSS folder is `game\tss` next to the executable. For example, a game server started with `--bind-ip 127.0.0.1 --http-port 43180 --no-https` uses this configuration.
+Configure RPCN as above and run ACI-CN-Game-Server. Put its HTTP or HTTPS base URL (optionally including a path prefix) in `[GameServer] Url` and point `[Game] TssDir` at the folder containing your RPCS3 `NPWR04428_00-*.tss` files. The default TSS folder is `game\tss` next to the executable. For example, a game server started with `--bind-ip 127.0.0.1 --http-port 43180 --no-https` uses this configuration.
 
 ```ini
 [Game]
@@ -182,9 +190,12 @@ TssDir = D:\RPCS3\portable\tss
 
 [GameServer]
 Url = http://127.0.0.1:43180
+UseSystemProxy = 0
 ```
 
-The client sends the game's HTTP requests to this origin, including the RPCN-issued ticket in `/Wind/authorize`. For an HTTPS origin the certificate must be trusted by Windows. Leave both `[RPCN] Host` and `[GameServer] Url` blank to play offline.
+Game server requests connect directly by default. Set `UseSystemProxy = 1` to use Windows proxy settings after restarting the game. RPCN is unaffected.
+
+The client sends the game's HTTP requests to this base URL, including the RPCN-issued ticket in `/Wind/authorize`. For an HTTPS origin the certificate must be trusted by Windows. Leave both `[RPCN] Host` and `[GameServer] Url` blank to play offline.
 
 The runtime automatically completes the agreement step whenever the game requests it during sign-in.
 
