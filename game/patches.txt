@@ -40,3 +40,4 @@
 0x004b8938 0x81220c58 replace extern void ppu_vr_tag_text(const PPUContext*, uint8_t*); ppu_vr_tag_text(ctx, base); ctx->r[9] = PPU_LW(base, (uint32_t)(ctx->r[2] + 3160));
 0x004bba20 0x801e0000 replace extern uint32_t ppu_vr_begin_text(const PPUContext*, uint8_t*); ctx->r[0] = ppu_vr_begin_text(ctx, base);
 0x004bbea0 0x3d300001 replace extern void ppu_vr_end_texts(const PPUContext*, uint8_t*); ppu_vr_end_texts(ctx, base); ctx->r[9] = ctx->r[16] + 65536;
+0x006157f0 0x4801612d replace extern void ppu_flight_update(PPUContext*, uint8_t*, PPCFunc); ctx->lr = 0x6157f4ull; ppu_flight_update(ctx, base, sub_62b91c);

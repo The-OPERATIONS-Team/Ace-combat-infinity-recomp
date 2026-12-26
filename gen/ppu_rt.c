@@ -2841,6 +2841,135 @@ int ppu_ui_whole_frames(double* rest){
     return frames;
 }
 
+/* The guest stores three orthonormal axes and a position in big-endian
+   float4 rows. Re-orthogonalize the short arc between consecutive ticks. */
+static void flight_pose(uint8_t* out, uint8_t* prev, uint8_t* next, float alpha,
+                        float tangent[2][3], uint8_t* direction){
+    float m[4][3];
+    for(int i=0;i<4;i++) for(int j=0;j<3;j++){
+        int off=i*16+j*4;
+        float a=PPU_LFS(prev,off), b=PPU_LFS(next,off);
+        if(i==3 && fabsf(b-a)>100.0f) return; /* respawn or teleport */
+        float delta=b-a;
+        m[i][j]=a+delta*alpha;
+        // A linear position track produces a step in derived velocity at
+        // each tick. Match endpoint derivatives across adjacent segments.
+        if(i==3) m[i][j]+=alpha*(1-alpha)*(
+            (1-alpha)*(tangent[0][j]-delta)-alpha*(tangent[1][j]-delta));
+    }
+    for(int i=0;i<3;i++){
+        for(int k=0;k<i;k++){
+            float dot=0;
+            for(int j=0;j<3;j++) dot+=m[i][j]*m[k][j];
+            for(int j=0;j<3;j++) m[i][j]-=dot*m[k][j];
+        }
+        float len=0;
+        for(int j=0;j<3;j++) len+=m[i][j]*m[i][j];
+        if(!(len>0.5f && len<1.5f)) return;
+        float scale=1.0f/sqrtf(len);
+        for(int j=0;j<3;j++) m[i][j]*=scale;
+    }
+    for(int i=0;i<4;i++) for(int j=0;j<3;j++)
+        PPU_STFS(out,i*16+j*4,m[i][j]);
+
+    // The flight path marker needs the movement direction, independent
+    // of the aircraft's forward axis during a turn.
+    float v[3], len=0;
+    for(int j=0;j<3;j++){
+        float a=PPU_LFS(prev,64+j*4), b=PPU_LFS(next,64+j*4);
+        v[j]=a+(b-a)*alpha;
+        len+=v[j]*v[j];
+    }
+    if(len>0.5f && len<1.5f){
+        float scale=1.0f/sqrtf(len);
+        for(int j=0;j<3;j++) PPU_STFS(direction,j*4,v[j]*scale);
+    }
+}
+
+/* Flight combines per-tick turn drag, cruise recovery and orientation
+   projection. Keep those operations together at the original simulation
+   rate. Use the aircraft's own dt so slow motion and pauses still apply. */
+void ppu_flight_update(PPUContext* ctx, uint8_t* base, PPCFunc update){
+    double dt = ctx->f[1];
+    if(!ppu_gcm_extended_frame_rate() || !(dt > 0.0) || dt > 0.25){
+        update(ctx, base);
+        return;
+    }
+    typedef struct {
+        uint32_t plane, frame, owner;
+        double ticks;
+        uint8_t prev[76], next[76], shown[76]; // pose and unit direction
+        float tangent[2][3], displacement[3];
+        int has_segment;
+    } FlightClock;
+    static __declspec(thread) FlightClock clocks[64];
+    uint32_t plane = (uint32_t)ctx->r[3];
+    uint32_t frame = PPU_LW(base, 0xe9446c);
+    FlightClock* clock = NULL;
+    for(unsigned i = 0; i < 64; ++i){
+        if(clocks[i].plane == plane){ clock = &clocks[i]; break; }
+        if(!clock && (!clocks[i].plane || frame - clocks[i].frame > 2))
+            clock = &clocks[i];
+    }
+    if(!clock){ update(ctx, base); return; }
+    uint32_t owner = PPU_LW(base,plane+0x44);
+    if(!owner || owner != plane-0x30a0 || PPU_LW(base,plane+5768)==2){
+        update(ctx,base);
+        return;
+    }
+    // Both flight paths publish to owner+0x70. Restore only if the game
+    // hasn't replaced that pose (e.g. a reset or a scripted camera cut).
+    uint8_t* pose=base+owner+0x70;
+    uint8_t* direction=base+plane+0x8f0;
+    int reset=clock->plane != plane || clock->owner != owner || frame-clock->frame > 2;
+    if(reset) clock->ticks=0.0;
+    if(reset || memcmp(pose+48,clock->shown+48,12)){
+        clock->owner=owner;
+        clock->has_segment=0;
+        memset(clock->tangent,0,sizeof(clock->tangent));
+        memcpy(clock->next,pose,64);
+        memcpy(clock->prev,pose,64);
+    } else memcpy(pose,clock->next,64);
+    // Never feed the displayed direction back into turn drag.
+    if(!clock->has_segment || memcmp(direction,clock->shown+64,12)){
+        memcpy(clock->next+64,direction,12);
+        memcpy(clock->prev+64,direction,12);
+    } else memcpy(direction,clock->next+64,12);
+    clock->plane = plane;
+    clock->frame = frame;
+    clock->ticks += dt * 30.0;
+    int steps = (int)clock->ticks;
+    clock->ticks -= steps;
+    uint64_t toc = ctx->r[2], arg4 = ctx->r[4], arg5 = ctx->r[5], lr = ctx->lr;
+    for(int i = 0; i < steps; ++i){
+        ctx->r[2] = toc;
+        ctx->r[3] = plane;
+        ctx->r[4] = arg4;
+        ctx->r[5] = arg5;
+        ctx->lr = lr;
+        ctx->f[1] = 1.0f / 30.0f;
+        memcpy(clock->prev,pose,64);
+        memcpy(clock->prev+64,direction,12);
+        update(ctx, base);
+        memcpy(clock->next,pose,64);
+        memcpy(clock->next+64,direction,12);
+        for(int j=0;j<3;j++){
+            int off=48+4*j;
+            float d=PPU_LFS(pose,off)-PPU_LFS(clock->prev,off);
+            float change=d-clock->displacement[j];
+            if(clock->has_segment && fabsf(change)<10.0f){
+                clock->tangent[0][j]=clock->tangent[1][j];
+                clock->tangent[1][j]=d+0.5f*change;
+            } else clock->tangent[0][j]=clock->tangent[1][j]=d;
+            clock->displacement[j]=d;
+        }
+        clock->has_segment=1;
+    }
+    flight_pose(pose,clock->prev,clock->next,(float)clock->ticks,clock->tangent,direction);
+    memcpy(clock->shown+64,direction,12);
+    memcpy(clock->shown,pose,64);
+}
+
 /* Menu shots have both a sequence clock and integer per-track counters.
    Tick the entire player together so the camera never outruns the cut. */
 void ppu_menu_camera_update(PPUContext* ctx, uint8_t* base, PPCFunc update){
