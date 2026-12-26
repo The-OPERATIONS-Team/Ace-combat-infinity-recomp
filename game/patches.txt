@@ -41,15 +41,3 @@
 0x004bba20 0x801e0000 replace extern uint32_t ppu_vr_begin_text(const PPUContext*, uint8_t*); ctx->r[0] = ppu_vr_begin_text(ctx, base);
 0x004bbea0 0x3d300001 replace extern void ppu_vr_end_texts(const PPUContext*, uint8_t*); ppu_vr_end_texts(ctx, base); ctx->r[9] = ctx->r[16] + 65536;
 0x006157f0 0x4801612d replace extern void ppu_flight_update(PPUContext*, uint8_t*, PPCFunc); ctx->lr = 0x6157f4ull; ppu_flight_update(ctx, base, sub_62b91c);
-0x000e19f0 0x38600000 guard extern int ppu_oel_debug(void); if (ppu_oel_debug()) ctx->r[3] = 1;
-0x000e1bb4 0x4bfadc4d guard extern int ppu_oel_debug(void); if (ppu_oel_debug()) ctx->r[3] = 1;
-0x000e1a6c 0x4bfadda5 guard extern int ppu_oel_debug(void); if (ppu_oel_debug()) ctx->r[3] = 1;
-0x000e1190 0x38600000 guard extern int ppu_oel_debug(void); if (ppu_oel_debug()) ctx->r[3] = 1;
-0x001274c0 0x409e0038 guard extern int ppu_campaign_cleared(void); if (ppu_campaign_cleared()) goto loc_1274f8;
-0x0012750c 0x419effb8 guard extern int ppu_campaign_cleared(void); if (ppu_campaign_cleared()) {}
-0x00127530 0x4bfa33d1 guard extern int ppu_campaign_cleared(void); if (ppu_campaign_cleared()) ctx->r[3] = 8;
-0x0012759c 0x4bfa3419 guard extern int ppu_campaign_cleared(void); if (ppu_campaign_cleared()) ctx->r[3] = 1;
-0x00127640 0x4bfa3415 guard extern int ppu_campaign_cleared(void); if (ppu_campaign_cleared()) ctx->r[3] = 1;
-0x002a33ac 0xc3e90054 replace ; extern int ppu_long_missions(void); const int long_mission = ppu_long_missions(); ctx->f[31] = long_mission ? 1800.0 : PPU_LFS(base,(uint32_t)(ctx->r[9]+84));
-0x002a36f4 0xefe00372 guard if (long_mission) ctx->f[31] = 1800.0;
-0x002a33d0 0x409e02a4 guard if (long_mission) {}

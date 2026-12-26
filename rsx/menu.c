@@ -65,13 +65,7 @@ static const Row vr_rows[] = {
     {"HUD Size", SETTING_VR_HUD_SIZE, LIST(sizes), "Set the size of the HUD, menus and screen.\nTarget markers stay on their targets at every size."},
     {"Recenter View", RECENTER, NULL, 0, "Face forward and confirm to reset the view."},
 };
-static const Row game_rows[] = {
-    {"30-Minute Missions", SETTING_LONG_MISSIONS, LIST(off_on),
-     "Applies when the next mission timer starts.\nUse the same setting as other players."},
-};
-static const Page pages[] = {
-    {"Graphics", LIST(graphics_rows)}, {"VR", LIST(vr_rows)}, {"Game", LIST(game_rows)}
-};
+static const Page pages[] = {{"Graphics", LIST(graphics_rows)}, {"VR", LIST(vr_rows)}};
 enum { PAGE_COUNT = sizeof pages / sizeof *pages };
 
 typedef struct {

@@ -109,16 +109,13 @@ Controllers work through XInput and SDL3, so Xbox pads and a DualShock 4 both wo
 | Backspace | Select |
 | F4 | Settings menu |
 
-Press F4 to open the settings menu. It changes the display mode, vertical sync, resolution, frame rate limit, anisotropic filtering, VR settings and the mission timer while the game runs, and saves them to `config.ini` when you close it. Use the arrow keys, the mouse or a controller. The game keeps running behind the menu but does not receive your input.
+Press F4 to open the settings menu. It changes the display mode, vertical sync, resolution, frame rate limit, anisotropic filtering and VR settings while the game runs, and saves them to `config.ini` when you close it. Use the arrow keys, the mouse or a controller. The game keeps running behind the menu but does not receive your input.
 
 A few settings in `config.ini`:
 
 | Setting | Effect |
 | --- | --- |
 | `[Game] Fuel` | Sortie tickets granted per refill (default 6). `0` turns the offline fuel patch off |
-| `[Game] OelDebug` | Enable OEL debug script callbacks (default 1). Set to 0 to use the original checks |
-| `[Game] CampaignCleared` | Report eight campaign clears and both completion flags to scripts (default 1). Set to 0 for actual progress. This does not grant rewards |
-| `[Game] LongMissions` | F4 > Game > 30-Minute Missions. Off (0) by default. Changes apply when the next mission timer initializes. Use the same value on all clients |
 | `[Audio] Volume` | Master volume, default `1.0` |
 | `[Input] GamepadForegroundOnly` | `1` requires window focus for gamepads and is the default. `0` allows gamepads to work in the background. Keyboard input always requires focus |
 | `[Video] WindowMode` | `windowed` or `borderless`, which fills the screen. Defaults to `windowed` |
