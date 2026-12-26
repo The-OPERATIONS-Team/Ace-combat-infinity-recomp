@@ -84,7 +84,9 @@ static int rsxd_diag_on(const char* on, const char* off){
     return (config_advanced(on) || config_advanced("PS3_RSX_DIAG")) ? 1 : 0;
 }
 static int g_in_rp=0;
-static VkRenderPass g_pass[2][2];
+static VkRenderPass g_pass[2][2], g_mask_pass[2][2];
+static VkFormat g_mask_format;
+static int g_in_mask;
 static int g_vr;
 static VrView g_vr_view;
 static VkDescriptorSetLayout g_dsl;
@@ -119,6 +121,14 @@ static VkBuffer g_ptbuf; static VkDeviceMemory g_ptmem; static uint8_t* g_ptptr;
 typedef struct {
     uint32_t ea, w, h;
     uint32_t gpu_w, gpu_h;
+    struct {
+        VkImage img;
+        VkDeviceMemory mem;
+        VkImageView view;
+        VkFramebuffer fb;
+        uint64_t frame;
+        uint32_t zea;
+    } mask;
     VkImage img; VkDeviceMemory mem; VkImageView view;
     VkImage z;   VkDeviceMemory zmem; VkImageView zview;
     uint32_t zea, zpitch;
@@ -515,6 +525,39 @@ static int draw_up(void){
         if(vkCreateRenderPass(g_dev,&rpci,NULL,&g_pass[isf][stereo])) return 0;
     }
 
+    // Only HUD mask draws need stencil. Keep the normal D32 render targets
+    // and their depth sampling views unchanged.
+    VkFormat formats[]={VK_FORMAT_S8_UINT,VK_FORMAT_D24_UNORM_S8_UINT,VK_FORMAT_D32_SFLOAT_S8_UINT};
+    for(unsigned i=0;i<sizeof(formats)/sizeof(formats[0]);i++){
+        VkFormatProperties props;
+        vkGetPhysicalDeviceFormatProperties(g_phys,formats[i],&props);
+        if(props.optimalTilingFeatures&VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT){
+            g_mask_format=formats[i]; break;
+        }
+    }
+    if(g_mask_format){
+        // Synchronize color blending across pass switches, and preserve the
+        // stencil contents if uploads interrupt the writer/reader pair.
+        VkPipelineStageFlags stages=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        VkAccessFlags writes=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        VkAccessFlags access=writes|VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+        VkSubpassDependency deps[]={
+            {VK_SUBPASS_EXTERNAL,0,stages,stages,writes,access,VK_DEPENDENCY_BY_REGION_BIT},
+            {0,VK_SUBPASS_EXTERNAL,stages,stages,writes,access,VK_DEPENDENCY_BY_REGION_BIT}};
+        rpci.dependencyCount=2;
+        rpci.pDependencies=deps;
+        at[1].format=g_mask_format;
+        at[1].loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        at[1].storeOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        at[1].stencilLoadOp=VK_ATTACHMENT_LOAD_OP_LOAD;
+        at[1].stencilStoreOp=VK_ATTACHMENT_STORE_OP_STORE;
+        for(int isf=0;isf<2;isf++) for(int stereo=0;stereo<=g_vr;stereo++){
+            at[0].format=isf?VK_FORMAT_R32G32B32A32_SFLOAT:VK_FORMAT_B8G8R8A8_UNORM;
+            rpci.pNext=stereo?&eyes:NULL;
+            if(vkCreateRenderPass(g_dev,&rpci,NULL,&g_mask_pass[isf][stereo])) return 0;
+        }
+    }
     VkDescriptorSetLayoutBinding binds[24];
     binds[0]=(VkDescriptorSetLayoutBinding){.binding=0,
         .descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
@@ -863,7 +906,16 @@ static int make_img_tex(uint32_t w, uint32_t h, uint32_t d, uint32_t nmip,
     return 1;
 }
 
+static void mask_release(Surf* s){
+    vkDestroyFramebuffer(g_dev,s->mask.fb,NULL);
+    vkDestroyImageView(g_dev,s->mask.view,NULL);
+    vkDestroyImage(g_dev,s->mask.img,NULL);
+    vkFreeMemory(g_dev,s->mask.mem,NULL);
+    memset(&s->mask,0,sizeof s->mask);
+}
+
 static void surf_release(Surf* s){
+    mask_release(s);
     vkDestroyFramebuffer(g_dev,s->fb,NULL);
     vkDestroyImageView(g_dev,s->view,NULL);
     vkDestroyImageView(g_dev,s->vertex_view,NULL);
@@ -981,8 +1033,30 @@ static Surf* surf_get(uint32_t ea, uint32_t w, uint32_t h){
     return best;
 }
 
-static void rp_begin(Surf* s){
-    if(g_in_rp&&g_cur==s) return;
+static int mask_create(Surf* s){
+    VkImageAspectFlags aspect=VK_IMAGE_ASPECT_STENCIL_BIT;
+    if(g_mask_format!=VK_FORMAT_S8_UINT) aspect|=VK_IMAGE_ASPECT_DEPTH_BIT;
+    if(!make_img_layers(s->gpu_w,s->gpu_h,s->layers,flat_view_type(),g_mask_format,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,aspect,
+        &s->mask.img,&s->mask.mem,&s->mask.view)) goto fail;
+    VkImageView views[]={s->view,s->mask.view};
+    VkFramebufferCreateInfo ci={.sType=VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass=g_mask_pass[s->isf][s->layers-1],.attachmentCount=2,.pAttachments=views,
+        .width=s->gpu_w,.height=s->gpu_h,.layers=1};
+    if(vkCreateFramebuffer(g_dev,&ci,NULL,&s->mask.fb)) goto fail;
+    s->mask.frame=~0ull;
+    rp_end(); cmd_begin();
+    img_barrier1(s->mask.img,aspect,1,s->layers,VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,0,
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    return 1;
+fail:
+    mask_release(s);
+    return 0;
+}
+
+static void rp_begin_mode(Surf* s,int masked){
+    if(g_in_rp&&g_cur==s&&g_in_mask==masked) return;
     rp_end();
     cmd_begin();
     if(!s->inited||s->layout!=0){
@@ -1031,10 +1105,29 @@ static void rp_begin(Surf* s){
         }
     }
     VkRenderPassBeginInfo rbi={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-        .renderPass=g_pass[s->isf][s->layers-1],.framebuffer=s->fb,
+        .renderPass=(masked?g_mask_pass:g_pass)[s->isf][s->layers-1],
+        .framebuffer=masked?s->mask.fb:s->fb,
         .renderArea={{0,0},{s->gpu_w,s->gpu_h}}};
     vkCmdBeginRenderPass(g_cmd,&rbi,VK_SUBPASS_CONTENTS_INLINE);
-    g_in_rp=1; g_cur=s;
+    g_in_rp=1; g_cur=s; g_in_mask=masked;
+}
+
+static void rp_begin(Surf* s){ rp_begin_mode(s,0); }
+
+// The HUD writes a fresh sector with no color writes, then draws the ring
+// wherever the stencil is nonzero. Both draws bypass depth and share color A.
+enum { MASK_NONE, MASK_WRITE, MASK_READ };
+static int mask_mode(void){
+    if(!g_mask_format || !g_rsx.stencil_test || g_rsx.stencil2_test ||
+       g_rsx.depth_mask || (g_rsx.depth_test && g_rsx.depth_func!=0x207) ||
+       g_rsx.stencil_fail!=0x1e00 || g_rsx.stencil_zfail!=0x1e00) return MASK_NONE;
+    if(!g_rsx.color_mask && g_rsx.stencil_func==0x207 &&
+       g_rsx.stencil_zpass==0x1e01 && g_rsx.stencil_mask==255 && g_rsx.stencil_ref)
+        return MASK_WRITE;
+    if(g_rsx.color_mask && g_rsx.stencil_func==0x205 &&
+       g_rsx.stencil_zpass==0x1e00 && !g_rsx.stencil_ref && g_rsx.stencil_fmask==255)
+        return MASK_READ;
+    return MASK_NONE;
 }
 
 static Surf* current_rt(void){
@@ -1055,7 +1148,7 @@ static Surf* current_rt(void){
     uint32_t zloc=dma_loc(g_rsx.ctx_dma_zeta);
     uint32_t zea=g_rsx.zeta.pitch?resolve(g_rsx.zeta.offset,zloc):0;
     if(zea&&(!(g_rsx.depth_test||g_rsx.depth_mask)||g_rsx.zeta.pitch<w*2u)) zea=0;
-    Surf* rt=surf_get((zea&&!g_rsx.color_mask)?zea:ea,w,h);
+    Surf* rt=surf_get((zea&&!g_rsx.color_mask&&mask_mode()!=MASK_WRITE)?zea:ea,w,h);
     if(rt&&zea){
         if(rt->zea!=zea){ static int wnz; if(wnz++<32)
             fprintf(stderr,"[RSXD] surface 0x%x %ux%u zeta=0x%x pitch=%u\n",
@@ -1410,7 +1503,7 @@ static uint64_t vp_program_hash(uint32_t* count){
     return hash;
 }
 
-static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf* rt, const VrPlan* plan,
+static VkPipeline pipe_get(int mask,uint32_t prim, uint32_t attr_present_mask, const Surf* rt, const VrPlan* plan,
                            uint32_t* out_used_attrs, uint32_t* out_tex_used,
                            uint32_t* out_vtex_used, uint32_t* out_nconst){
     DP_T0(t_key);
@@ -1456,6 +1549,10 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
         st[14]=(st[14]^((uint32_t)format<<8|stride))*2654435761u+a;
     }
     h=hash_u32s(st,sizeof st/4,h);
+    if(mask){
+        uint32_t key[]={(uint32_t)mask,g_rsx.stencil_ref};
+        h=hash_u32s(key,2,h);
+    }
     uint32_t tk[64];
     for(int u=0;u<16;u++){ tk[u*4]=g_rsx.tex[u].control1;
         uint32_t zf=tex_zfunc(u); tk[u*4+1]=zf;
@@ -1582,6 +1679,14 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
         .depthTestEnable=(g_rsx.depth_test&&!nodepth)?VK_TRUE:VK_FALSE,
         .depthWriteEnable=g_rsx.depth_mask?VK_TRUE:VK_FALSE,
         .depthCompareOp=cmpop(g_rsx.depth_func)};
+    if(mask){
+        ds.depthTestEnable=VK_FALSE;
+        ds.stencilTestEnable=VK_TRUE;
+        ds.front=ds.back=(VkStencilOpState){
+            .compareOp=cmpop(g_rsx.stencil_func),.compareMask=255,
+            .reference=g_rsx.stencil_ref,.writeMask=255,
+            .passOp=mask==MASK_WRITE?VK_STENCIL_OP_REPLACE:VK_STENCIL_OP_KEEP};
+    }
     VkPipelineColorBlendAttachmentState ba={
         .blendEnable=(g_rsx.blend_enable&&!noblend)?VK_TRUE:VK_FALSE,
         .srcColorBlendFactor=blendf(g_rsx.blend_sfactor&0xffff),
@@ -1621,7 +1726,7 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
         .pInputAssemblyState=&ia,.pViewportState=&vpst,
         .pRasterizationState=&rs,.pMultisampleState=&ms,
         .pDepthStencilState=&ds,.pColorBlendState=&cb,.pDynamicState=&dst,
-        .layout=g_playout,.renderPass=g_pass[isf][rt->layers-1],.subpass=0};
+        .layout=g_playout,.renderPass=(mask?g_mask_pass:g_pass)[isf][rt->layers-1],.subpass=0};
     if(!pipe){
         VkShaderModule vm=make_module(vs_spv,nvs), fm=make_module(fs_spv,nfs);
         if(!vm||!fm) return VK_NULL_HANDLE;
@@ -2638,7 +2743,11 @@ void rsxd_end(void){
         if(!draw_geometry(prim,&geo)) return;
         vr_plan_draw(&plan,rt,&geo);
     }
-    VkPipeline pipe=pipe_get(prim,0,rt,&plan,&used,&texu,&vtexu,&nfpc);
+    int mask=mask_mode();
+    if(mask==MASK_READ && (!rt->mask.fb || rt->mask.frame!=g_frame || rt->mask.zea!=rt->zea))
+        mask=MASK_NONE;
+    if(mask==MASK_WRITE && !rt->mask.fb && !mask_create(rt)) return;
+    VkPipeline pipe=pipe_get(mask,prim,0,rt,&plan,&used,&texu,&vtexu,&nfpc);
     if(!pipe) return;
     DP_T0(t_tex);
     DescriptorKey bindings;
@@ -2972,7 +3081,14 @@ void rsxd_end(void){
     DP_T1(DP_DESC,t_desc);
 
     DP_T0(t_rec);
-    rp_begin(rt);
+    rp_begin_mode(rt,mask!=MASK_NONE);
+    if(mask==MASK_WRITE){
+        VkClearAttachment clear={.aspectMask=VK_IMAGE_ASPECT_STENCIL_BIT};
+        VkClearRect rect={.rect={{0,0},{rt->gpu_w,rt->gpu_h}},.layerCount=1};
+        vkCmdClearAttachments(g_cmd,1,&clear,1,&rect);
+        rt->mask.frame=g_frame;
+        rt->mask.zea=rt->zea;
+    }
     rt->cver=++g_surf_ver;
     if(g_rsx.depth_mask) rt->zver=rt->cver;
     int first_draw=!g_bound.pipeline;
@@ -3287,6 +3403,7 @@ static void rsxd_clear_inner(uint32_t mask){
     if(!draw_up()) return;
     Surf* rt=current_rt();
     if(!rt) return;
+    if(mask&GCM_CLEAR_S) rt->mask.frame=~0ull;
     rp_begin(rt);
     VkClearAttachment ca[2]; uint32_t nca=0;
     VkClearRect cr={.rect=scissor_rect(rt),.layerCount=1};
@@ -3668,6 +3785,7 @@ static void resize_surfaces(void){
             cmd_submit();
         }
         Surf old=*s;
+        s->mask=sized.mask;
         s->img=sized.img; s->mem=sized.mem; s->view=sized.view;
         s->vertex_view=sized.vertex_view;
         s->z=sized.z; s->zmem=sized.zmem; s->zview=sized.zview;
